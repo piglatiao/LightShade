@@ -1,0 +1,4 @@
+[target.x86_64-pc-windows-gnu]
+# The GNU linker can emit a broken import table for mixed Windows raw DLL imports.
+linker = "rust-lld.exe"
+rustflags = ["-C", "linker-flavor=ld.lld"]

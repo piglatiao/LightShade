@@ -1,0 +1,220 @@
+use windows::Win32::Foundation::{
+    COLORREF, ERROR_CLASS_ALREADY_EXISTS, ERROR_NOT_FOUND, GetLastError, HINSTANCE, HWND, LPARAM,
+    LRESULT, POINT, WPARAM,
+};
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint, ScreenToClient,
+};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::WindowsAndMessaging::*;
+use windows::core::{Error, PCWSTR, Result, w};
+
+const CLASS: PCWSTR = w!("LiteWallpaper.VideoHost");
+const RAISE_DESKTOP: u32 = 0x052c;
+
+struct DesktopLayer {
+    parent: HWND,
+    background: HWND,
+    icons: Option<HWND>,
+}
+
+impl DesktopLayer {
+    fn find() -> Result<Self> {
+        // Explorer uses a separate WorkerW on older layouts. New layouts use layered Progman
+        // children, so the video window goes between the icon view and the system background.
+        // See https://github.com/lively-community/lively/issues/2074.
+        unsafe {
+            let progman =
+                FindWindowW(w!("Progman"), PCWSTR::null()).map_err(|_| missing_layer())?;
+            if let Ok(layer) = Self::find_in_shell(progman) {
+                return Ok(layer);
+            }
+
+            // Ask Explorer to create the background layer only when it is missing.
+            SendMessageTimeoutW(
+                progman,
+                RAISE_DESKTOP,
+                WPARAM(0x0d),
+                LPARAM(1),
+                SMTO_ABORTIFHUNG,
+                500,
+                None,
+            );
+            Self::find_in_shell(progman)
+        }
+    }
+
+    fn find_in_shell(progman: HWND) -> Result<Self> {
+        unsafe {
+            if GetWindowLongPtrW(progman, GWL_EXSTYLE) as u32 & WS_EX_NOREDIRECTIONBITMAP.0 != 0 {
+                let icons =
+                    FindWindowExW(Some(progman), None, w!("SHELLDLL_DefView"), PCWSTR::null())
+                        .map_err(|_| missing_layer())?;
+                let background =
+                    FindWindowExW(Some(progman), Some(icons), w!("WorkerW"), PCWSTR::null())
+                        .map_err(|_| missing_layer())?;
+                return Ok(Self {
+                    parent: progman,
+                    background,
+                    icons: Some(icons),
+                });
+            }
+
+            let mut background = HWND::default();
+            // EnumWindows returns failure when our callback terminates it after finding the layer.
+            let _ = EnumWindows(
+                Some(find_classic_background),
+                LPARAM(&mut background as *mut HWND as isize),
+            );
+            if background.is_invalid() {
+                return Err(missing_layer());
+            }
+            Ok(Self {
+                parent: background,
+                background,
+                icons: None,
+            })
+        }
+    }
+}
+
+unsafe extern "system" fn find_classic_background(
+    window: HWND,
+    data: LPARAM,
+) -> windows::core::BOOL {
+    unsafe {
+        if FindWindowExW(Some(window), None, w!("SHELLDLL_DefView"), PCWSTR::null()).is_ok()
+            && let Ok(background) = FindWindowExW(None, Some(window), w!("WorkerW"), PCWSTR::null())
+        {
+            *(data.0 as *mut HWND) = background;
+            return false.into();
+        }
+    }
+    true.into()
+}
+
+pub struct DesktopWindow {
+    hwnd: HWND,
+    layer: DesktopLayer,
+}
+
+impl DesktopWindow {
+    pub fn new() -> Result<Self> {
+        let layer = DesktopLayer::find()?;
+        unsafe {
+            let module = GetModuleHandleW(PCWSTR::null())?;
+            let instance = HINSTANCE(module.0);
+            let class = WNDCLASSW {
+                lpfnWndProc: Some(window_proc),
+                hInstance: instance,
+                lpszClassName: CLASS,
+                ..Default::default()
+            };
+            if RegisterClassW(&class) == 0 && GetLastError() != ERROR_CLASS_ALREADY_EXISTS {
+                return Err(Error::from_thread());
+            }
+
+            let mut style = WS_EX_NOACTIVATE | WS_EX_NOPARENTNOTIFY | WS_EX_TRANSPARENT;
+            if layer.icons.is_some() {
+                style |= WS_EX_LAYERED;
+            }
+            let hwnd = CreateWindowExW(
+                style,
+                CLASS,
+                PCWSTR::null(),
+                WS_CHILD | WS_CLIPCHILDREN,
+                0,
+                0,
+                1,
+                1,
+                Some(layer.parent),
+                None,
+                Some(instance),
+                None,
+            )?;
+            let window = Self { hwnd, layer };
+            if window.layer.icons.is_some() {
+                // An opaque layered child supports DX blt presentation on the raised desktop.
+                SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA)?;
+            }
+            window.resize()?;
+            Ok(window)
+        }
+    }
+
+    pub fn hwnd(&self) -> HWND {
+        self.hwnd
+    }
+
+    pub fn is_alive(&self) -> bool {
+        unsafe {
+            IsWindow(Some(self.hwnd)).as_bool()
+                && GetParent(self.hwnd).ok() == Some(self.layer.parent)
+                && IsWindow(Some(self.layer.background)).as_bool()
+                && self
+                    .layer
+                    .icons
+                    .is_none_or(|icons| IsWindow(Some(icons)).as_bool())
+        }
+    }
+
+    pub fn resize(&self) -> Result<()> {
+        if !self.is_alive() {
+            return Err(missing_layer());
+        }
+        unsafe {
+            let primary = MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY);
+            let mut monitor = MONITORINFO {
+                cbSize: size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            GetMonitorInfoW(primary, &mut monitor).ok()?;
+            let bounds = monitor.rcMonitor;
+            let mut origin = POINT {
+                x: bounds.left,
+                y: bounds.top,
+            };
+            ScreenToClient(self.layer.parent, &mut origin).ok()?;
+
+            let mut flags = SWP_NOACTIVATE | SWP_SHOWWINDOW;
+            if self.layer.icons.is_none() {
+                flags |= SWP_NOZORDER;
+            }
+            SetWindowPos(
+                self.hwnd,
+                self.layer.icons,
+                origin.x,
+                origin.y,
+                bounds.right - bounds.left,
+                bounds.bottom - bounds.top,
+                flags,
+            )
+        }
+    }
+}
+
+impl Drop for DesktopWindow {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = DestroyWindow(self.hwnd);
+        }
+    }
+}
+
+unsafe extern "system" fn window_proc(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match message {
+        WM_NCHITTEST => LRESULT(HTTRANSPARENT as isize),
+        WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+        WM_ERASEBKGND => LRESULT(1),
+        _ => unsafe { DefWindowProcW(hwnd, message, wparam, lparam) },
+    }
+}
+
+fn missing_layer() -> Error {
+    Error::new(ERROR_NOT_FOUND.to_hresult(), "找不到 Windows 桌面壁纸层")
+}
