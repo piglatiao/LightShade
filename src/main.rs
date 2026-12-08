@@ -1,24 +1,31 @@
 #![windows_subsystem = "windows"]
 
 mod desktop;
+mod picture;
 mod video;
 
 use std::cell::Cell;
 use std::ffi::OsString;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use desktop::DesktopWindow;
+use picture::Picture;
 use video::{VIDEO_ERROR, VIDEO_READY, Video};
 use windows::Win32::{
     Foundation::*,
-    Graphics::Dwm::{DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute},
+    Graphics::{
+        Dwm::{DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute},
+        Gdi::{COLOR_BACKGROUND, GetSysColor},
+    },
     System::{
         Com::{
             CLSCTX_INPROC_SERVER, CLSCTX_LOCAL_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance,
             CoInitializeEx, CoTaskMemFree, CoUninitialize,
         },
         LibraryLoader::GetModuleHandleW,
+        Registry::{HKEY_CURRENT_USER, RRF_RT_REG_SZ, RegGetValueW},
         RemoteDesktop::{
             NOTIFY_FOR_THIS_SESSION, WTSRegisterSessionNotification,
             WTSUnRegisterSessionNotification,
@@ -40,14 +47,20 @@ const TRAY_MESSAGE: u32 = WM_APP + 1;
 const CHOOSE_MESSAGE: u32 = WM_APP + 2;
 const FOREGROUND_MESSAGE: u32 = WM_APP + 3;
 const TRAY_KEY_SELECT: u32 = NIN_SELECT | 1;
+const TRAY_ICON_ID: u32 = 1;
+const PICTURE_TIMER: usize = 1;
+const PICTURE_POLL_MS: u32 = 250;
+const PICTURE_HANDOFF_GRACE: Duration = Duration::from_millis(750);
+const PICTURE_MAX_LIFETIME: Duration = Duration::from_secs(12);
 
 #[derive(Clone, Copy)]
 struct Pending {
     choose: bool,
-    menu: bool,
+    menu_at: Option<POINT>,
     refresh: bool,
     shell_changed: bool,
     display_changed: bool,
+    picture_timer: bool,
     playback_error: Option<(WPARAM, HRESULT)>,
     playback_ready: Option<WPARAM>,
 }
@@ -55,10 +68,11 @@ struct Pending {
 impl Pending {
     const EMPTY: Self = Self {
         choose: false,
-        menu: false,
+        menu_at: None,
         refresh: false,
         shell_changed: false,
         display_changed: false,
+        picture_timer: false,
         playback_error: None,
         playback_ready: None,
     };
@@ -69,6 +83,7 @@ thread_local! {
     static LOCKED: Cell<bool> = const { Cell::new(false) };
     static OWNER: Cell<HWND> = const { Cell::new(HWND(std::ptr::null_mut())) };
     static TASKBAR_CREATED: Cell<u32> = const { Cell::new(0) };
+    static TRAY_MENU_BLOCKED: Cell<bool> = const { Cell::new(false) };
 }
 
 fn pending(update: impl FnOnce(&mut Pending)) {
@@ -82,7 +97,13 @@ fn pending(update: impl FnOnce(&mut Pending)) {
 extern "system" fn owner_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match msg {
         TRAY_MESSAGE => match lparam.0 as u32 & 0xffff {
-            WM_CONTEXTMENU => pending(|events| events.menu = true),
+            WM_CONTEXTMENU if !TRAY_MENU_BLOCKED.get() => unsafe {
+                let mut point = POINT::default();
+                let _ = GetCursorPos(&mut point);
+                pending(|events| events.menu_at = Some(point));
+                // A sent Shell callback can run while GetMessageW is still waiting for a queued message.
+                let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
+            },
             NIN_SELECT | TRAY_KEY_SELECT | WM_LBUTTONDBLCLK => {
                 pending(|events| events.choose = true)
             }
@@ -95,6 +116,7 @@ extern "system" fn owner_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPAR
         }),
         VIDEO_READY => pending(|events| events.playback_ready = Some(wparam)),
         WM_DISPLAYCHANGE => pending(|events| events.display_changed = true),
+        WM_TIMER if wparam.0 == PICTURE_TIMER => pending(|events| events.picture_timer = true),
         WM_CLOSE => unsafe {
             let _ = EndMenu();
             PostQuitMessage(0);
@@ -236,7 +258,7 @@ impl Tray {
         let mut data = NOTIFYICONDATAW {
             cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
             hWnd: hwnd,
-            uID: 1,
+            uID: TRAY_ICON_ID,
             uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP,
             uCallbackMessage: TRAY_MESSAGE,
             hIcon: unsafe { LoadIconW(None, IDI_APPLICATION)? },
@@ -259,7 +281,7 @@ impl Tray {
         Ok(())
     }
 
-    fn menu(&self, paused: Option<bool>) -> Result<Action> {
+    fn menu(&self, paused: Option<bool>, fallback: POINT) -> Result<Action> {
         const CHOOSE: usize = 1;
         const TOGGLE: usize = 2;
         const EXIT: usize = 3;
@@ -287,18 +309,38 @@ impl Tray {
             AppendMenuW(menu.0, toggle_flags, TOGGLE, toggle_text)?;
             AppendMenuW(menu.0, MF_SEPARATOR, 0, None)?;
             AppendMenuW(menu.0, MF_STRING, EXIT, w!("退出"))?;
-            let mut point = POINT::default();
-            GetCursorPos(&mut point)?;
+            let icon = NOTIFYICONIDENTIFIER {
+                cbSize: std::mem::size_of::<NOTIFYICONIDENTIFIER>() as u32,
+                hWnd: self.0.hWnd,
+                uID: TRAY_ICON_ID,
+                ..Default::default()
+            };
+            let placement = Shell_NotifyIconGetRect(&icon).ok().map(|rect| TPMPARAMS {
+                cbSize: std::mem::size_of::<TPMPARAMS>() as u32,
+                rcExclude: rect,
+            });
+            let point = placement.as_ref().map_or(fallback, |params| POINT {
+                x: params.rcExclude.left + (params.rcExclude.right - params.rcExclude.left) / 2,
+                y: params.rcExclude.top,
+            });
             let _ = SetForegroundWindow(self.0.hWnd);
-            let selected = TrackPopupMenu(
+            TRAY_MENU_BLOCKED.set(true);
+            let selected = TrackPopupMenuEx(
                 menu.0,
-                TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
+                (TPM_RETURNCMD
+                    | TPM_NONOTIFY
+                    | TPM_RIGHTBUTTON
+                    | TPM_NOANIMATION
+                    | TPM_VERTICAL
+                    | TPM_CENTERALIGN
+                    | TPM_BOTTOMALIGN)
+                    .0,
                 point.x,
                 point.y,
-                None,
                 self.0.hWnd,
-                None,
+                placement.as_ref().map(std::ptr::from_ref),
             );
+            TRAY_MENU_BLOCKED.set(false);
             let _ = PostMessageW(Some(self.0.hWnd), WM_NULL, WPARAM(0), LPARAM(0));
             Ok(match selected.0 as usize {
                 CHOOSE => Action::Choose,
@@ -368,6 +410,52 @@ fn apply_picture(path: &Path) -> Result<()> {
             CoCreateInstance(&DesktopWallpaper, None, CLSCTX_LOCAL_SERVER)?;
         wallpaper.SetWallpaper(PCWSTR::null(), PCWSTR(wide.as_ptr()))
     }
+}
+
+fn desktop_setting(name: PCWSTR) -> Option<OsString> {
+    let mut value = [0_u16; 1024];
+    let mut bytes = size_of_val(&value) as u32;
+    let result = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!("Control Panel\\Desktop"),
+            name,
+            RRF_RT_REG_SZ,
+            None,
+            Some(value.as_mut_ptr().cast()),
+            Some(&mut bytes),
+        )
+    };
+    let length = (bytes as usize / size_of::<u16>()).saturating_sub(1);
+    (result == ERROR_SUCCESS && length < value.len()).then(|| OsString::from_wide(&value[..length]))
+}
+
+fn system_picture_matches(path: &Path) -> bool {
+    desktop_setting(w!("Wallpaper"))
+        .is_some_and(|setting| setting.eq_ignore_ascii_case(path.as_os_str()))
+}
+
+fn load_picture_preview(path: &Path) -> Option<Picture> {
+    if unsafe { GetSystemMetrics(SM_CMONITORS) } != 1 {
+        return None;
+    }
+    let style = desktop_setting(w!("WallpaperStyle"))?;
+    let position = match style.to_str()? {
+        "10" => DWPOS_FILL,
+        "6" => DWPOS_FIT,
+        "2" => DWPOS_STRETCH,
+        _ => return None,
+    };
+    let (size, background) = unsafe {
+        (
+            (
+                GetSystemMetrics(SM_CXSCREEN) as u32,
+                GetSystemMetrics(SM_CYSCREEN) as u32,
+            ),
+            COLORREF(GetSysColor(COLOR_BACKGROUND)),
+        )
+    };
+    Picture::load(path, size, position, background).ok()
 }
 
 fn show_error(owner: HWND, message: &str, error: &Error) {
@@ -440,10 +528,18 @@ struct Playback {
     ready: bool,
 }
 
+struct PicturePreview {
+    window: DesktopWindow,
+    path: PathBuf,
+    handoff_at: Option<Instant>,
+    expires_at: Instant,
+}
+
 struct App {
     owner: HWND,
     video_path: Option<PathBuf>,
     playback: Option<Playback>,
+    picture_preview: Option<PicturePreview>,
     notifications: Option<Notifications>,
     paused: bool,
 }
@@ -485,6 +581,7 @@ impl App {
 
     fn apply(&mut self, path: PathBuf) {
         if is_video(&path) {
+            self.clear_picture_preview();
             self.playback = None;
             self.video_path = Some(path);
             self.paused = false;
@@ -492,26 +589,65 @@ impl App {
                 .get_or_insert_with(|| Notifications::new(self.owner));
             self.update_or_pause();
         } else {
-            match apply_picture(&path) {
-                Ok(()) => {
-                    self.playback = None;
-                    self.video_path = None;
-                    self.notifications = None;
-                    LOCKED.set(false);
-                }
-                Err(error) => show_error(self.owner, "无法设置图片壁纸。", &error),
+            self.clear_picture_preview();
+            // Paint first so an Explorer call cannot delay the first visible frame.
+            if let Some(picture) = load_picture_preview(&path)
+                && let Ok(window) = DesktopWindow::preview(picture)
+                && unsafe { SetTimer(Some(self.owner), PICTURE_TIMER, PICTURE_POLL_MS, None) } != 0
+            {
+                self.picture_preview = Some(PicturePreview {
+                    window,
+                    path: path.clone(),
+                    handoff_at: None,
+                    expires_at: Instant::now() + PICTURE_MAX_LIFETIME,
+                });
             }
+            if let Err(error) = apply_picture(&path) {
+                self.clear_picture_preview();
+                show_error(self.owner, "无法设置图片壁纸。", &error);
+                return;
+            }
+            self.playback = None;
+            self.video_path = None;
+            self.notifications = None;
+            LOCKED.set(false);
         }
     }
 
     fn change(&mut self) {
-        self.playback = None;
-        match choose_file(self.owner) {
+        self.clear_picture_preview();
+        TRAY_MENU_BLOCKED.set(true);
+        let selection = choose_file(self.owner);
+        TRAY_MENU_BLOCKED.set(false);
+        match selection {
             Ok(Some(path)) => self.apply(path),
             Ok(None) => {}
             Err(error) => show_error(self.owner, "无法打开文件选择器。", &error),
         }
         self.update_or_pause();
+    }
+
+    fn clear_picture_preview(&mut self) {
+        if self.picture_preview.take().is_some() {
+            unsafe {
+                let _ = KillTimer(Some(self.owner), PICTURE_TIMER);
+            }
+        }
+    }
+
+    fn update_picture_preview(&mut self) {
+        let Some(preview) = &mut self.picture_preview else {
+            return;
+        };
+        let now = Instant::now();
+        if now >= preview.expires_at
+            || !preview.window.is_alive()
+            || preview.handoff_at.is_some_and(|handoff| now >= handoff)
+        {
+            self.clear_picture_preview();
+        } else if preview.handoff_at.is_none() && system_picture_matches(&preview.path) {
+            preview.handoff_at = Some(now + PICTURE_HANDOFF_GRACE);
+        }
     }
 
     fn playback_failed(&mut self, error: Error) {
@@ -590,6 +726,7 @@ fn run() -> Result<()> {
         owner,
         video_path: None,
         playback: None,
+        picture_preview: None,
         notifications: None,
         paused: false,
     };
@@ -608,9 +745,30 @@ fn run() -> Result<()> {
             },
         }
         let events = PENDING.replace(Pending::EMPTY);
+        let action = if let Some(point) = events.menu_at {
+            tray.menu(app.video_path.as_ref().map(|_| app.paused), point)?
+        } else if events.choose {
+            Action::Choose
+        } else {
+            Action::None
+        };
+        match action {
+            Action::Exit => return Ok(()),
+            Action::Choose => app.change(),
+            Action::Toggle if app.video_path.is_some() => {
+                app.paused = !app.paused;
+                app.update_or_pause();
+            }
+            _ => {}
+        }
         if events.shell_changed {
             let _ = tray.add();
             app.playback = None;
+        }
+        if events.shell_changed || events.display_changed {
+            app.clear_picture_preview();
+        } else if events.picture_timer {
+            app.update_picture_preview();
         }
         if let Some((failed, code)) = events.playback_error
             && app
@@ -638,22 +796,6 @@ fn run() -> Result<()> {
         }
         if events.refresh || events.shell_changed || events.display_changed {
             app.update_or_pause();
-        }
-        let action = if events.menu {
-            tray.menu(app.video_path.as_ref().map(|_| app.paused))?
-        } else if events.choose {
-            Action::Choose
-        } else {
-            Action::None
-        };
-        match action {
-            Action::Exit => return Ok(()),
-            Action::Choose => app.change(),
-            Action::Toggle if app.video_path.is_some() => {
-                app.paused = !app.paused;
-                app.update_or_pause();
-            }
-            _ => {}
         }
     }
 }

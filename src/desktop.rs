@@ -3,11 +3,14 @@ use windows::Win32::Foundation::{
     LRESULT, POINT, WPARAM,
 };
 use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint, ScreenToClient,
+    BeginPaint, EndPaint, GetMonitorInfoW, HDC, MONITOR_DEFAULTTOPRIMARY, MONITORINFO,
+    MonitorFromPoint, PAINTSTRUCT, ScreenToClient, UpdateWindow,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{Error, PCWSTR, Result, w};
+
+use crate::picture::Picture;
 
 const CLASS: PCWSTR = w!("LiteWallpaper.VideoHost");
 const RAISE_DESKTOP: u32 = 0x052c;
@@ -96,11 +99,24 @@ unsafe extern "system" fn find_classic_background(
 pub struct DesktopWindow {
     hwnd: HWND,
     layer: DesktopLayer,
+    picture: Option<Box<Picture>>,
 }
 
 impl DesktopWindow {
     pub fn new() -> Result<Self> {
-        let layer = DesktopLayer::find()?;
+        Self::create(DesktopLayer::find()?, None)
+    }
+
+    pub fn preview(picture: Picture) -> Result<Self> {
+        let shell = unsafe { GetShellWindow() };
+        if shell.is_invalid() {
+            return Err(missing_layer());
+        }
+        // A static preview should never ask Explorer to rearrange the desktop.
+        Self::create(DesktopLayer::find_in_shell(shell)?, Some(Box::new(picture)))
+    }
+
+    fn create(layer: DesktopLayer, picture: Option<Box<Picture>>) -> Result<Self> {
         unsafe {
             let module = GetModuleHandleW(PCWSTR::null())?;
             let instance = HINSTANCE(module.0);
@@ -132,12 +148,22 @@ impl DesktopWindow {
                 Some(instance),
                 None,
             )?;
-            let window = Self { hwnd, layer };
+            let window = Self {
+                hwnd,
+                layer,
+                picture,
+            };
+            if let Some(picture) = window.picture.as_deref() {
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, std::ptr::from_ref(picture) as isize);
+            }
             if window.layer.icons.is_some() {
                 // An opaque layered child supports DX blt presentation on the raised desktop.
                 SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA)?;
             }
             window.resize()?;
+            if window.picture.is_some() {
+                let _ = UpdateWindow(hwnd);
+            }
             Ok(window)
         }
     }
@@ -211,6 +237,27 @@ unsafe extern "system" fn window_proc(
         WM_NCHITTEST => LRESULT(HTTRANSPARENT as isize),
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
         WM_ERASEBKGND => LRESULT(1),
+        WM_PAINT | WM_PRINTCLIENT => unsafe {
+            let picture = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const Picture;
+            let Some(picture) = picture.as_ref() else {
+                return DefWindowProcW(hwnd, message, wparam, lparam);
+            };
+            if message == WM_PRINTCLIENT {
+                picture.paint(HDC(wparam.0 as _));
+            } else {
+                let mut paint = PAINTSTRUCT::default();
+                let dc = BeginPaint(hwnd, &mut paint);
+                if !dc.is_invalid() {
+                    picture.paint(dc);
+                }
+                let _ = EndPaint(hwnd, &paint);
+            }
+            LRESULT(0)
+        },
+        WM_NCDESTROY => unsafe {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            DefWindowProcW(hwnd, message, wparam, lparam)
+        },
         _ => unsafe { DefWindowProcW(hwnd, message, wparam, lparam) },
     }
 }
