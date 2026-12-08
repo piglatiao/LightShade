@@ -100,11 +100,12 @@ pub struct DesktopWindow {
     hwnd: HWND,
     layer: DesktopLayer,
     picture: Option<Box<Picture>>,
+    visible: std::cell::Cell<bool>,
 }
 
 impl DesktopWindow {
     pub fn new() -> Result<Self> {
-        Self::create(DesktopLayer::find()?, None)
+        Self::create(DesktopLayer::find()?, None, false)
     }
 
     pub fn preview(picture: Picture) -> Result<Self> {
@@ -113,10 +114,14 @@ impl DesktopWindow {
             return Err(missing_layer());
         }
         // A static preview should never ask Explorer to rearrange the desktop.
-        Self::create(DesktopLayer::find_in_shell(shell)?, Some(Box::new(picture)))
+        Self::create(
+            DesktopLayer::find_in_shell(shell)?,
+            Some(Box::new(picture)),
+            true,
+        )
     }
 
-    fn create(layer: DesktopLayer, picture: Option<Box<Picture>>) -> Result<Self> {
+    fn create(layer: DesktopLayer, picture: Option<Box<Picture>>, visible: bool) -> Result<Self> {
         unsafe {
             let module = GetModuleHandleW(PCWSTR::null())?;
             let instance = HINSTANCE(module.0);
@@ -152,6 +157,7 @@ impl DesktopWindow {
                 hwnd,
                 layer,
                 picture,
+                visible: std::cell::Cell::new(visible),
             };
             if let Some(picture) = window.picture.as_deref() {
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, std::ptr::from_ref(picture) as isize);
@@ -170,6 +176,11 @@ impl DesktopWindow {
 
     pub fn hwnd(&self) -> HWND {
         self.hwnd
+    }
+
+    pub fn show(&self) -> Result<()> {
+        self.visible.set(true);
+        self.resize()
     }
 
     pub fn is_alive(&self) -> bool {
@@ -202,7 +213,10 @@ impl DesktopWindow {
             };
             ScreenToClient(self.layer.parent, &mut origin).ok()?;
 
-            let mut flags = SWP_NOACTIVATE | SWP_SHOWWINDOW;
+            let mut flags = SWP_NOACTIVATE;
+            if self.visible.get() {
+                flags |= SWP_SHOWWINDOW;
+            }
             if self.layer.icons.is_none() {
                 flags |= SWP_NOZORDER;
             }

@@ -104,6 +104,8 @@ pub struct VideoSettings {
     pub mute: bool,
     #[serde(default = "default_true")]
     pub pause_on_fullscreen: bool,
+    #[serde(default = "default_true")]
+    pub pause_on_lock: bool,
 }
 
 impl Default for VideoSettings {
@@ -112,6 +114,7 @@ impl Default for VideoSettings {
             loop_playback: true,
             mute: true,
             pause_on_fullscreen: true,
+            pause_on_lock: true,
         }
     }
 }

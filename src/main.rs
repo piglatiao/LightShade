@@ -5,6 +5,7 @@ mod crop;
 mod crop_geometry;
 mod desktop;
 mod picture;
+mod playback_state;
 mod video;
 mod wallpaper;
 
@@ -16,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use desktop::DesktopWindow;
 use picture::Picture;
-use video::{VIDEO_ERROR, VIDEO_READY, Video};
+use video::{VIDEO_ENDED, VIDEO_ERROR, VIDEO_READY, Video};
 use windows::Win32::{
     Foundation::*,
     Graphics::{
@@ -63,6 +64,7 @@ const CROP_COMPLETE_MESSAGE: u32 = WM_APP + 5;
 const TRAY_KEY_SELECT: u32 = NIN_SELECT | 1;
 const TRAY_ICON_ID: u32 = 1;
 const PICTURE_TIMER: usize = 1;
+const VIDEO_TIMER: usize = 2;
 const PICTURE_POLL_MS: u32 = 250;
 const PICTURE_HANDOFF_GRACE: Duration = Duration::from_millis(750);
 const PICTURE_MAX_LIFETIME: Duration = Duration::from_secs(12);
@@ -75,6 +77,8 @@ struct Pending {
     shell_changed: bool,
     display_changed: bool,
     picture_timer: bool,
+    video_timer: bool,
+    playback_ended: Option<usize>,
     playback_error: Option<(WPARAM, HRESULT)>,
     playback_ready: Option<WPARAM>,
     image_mode: Option<usize>,
@@ -89,6 +93,8 @@ impl Pending {
         shell_changed: false,
         display_changed: false,
         picture_timer: false,
+        video_timer: false,
+        playback_ended: None,
         playback_error: None,
         playback_ready: None,
         image_mode: None,
@@ -136,9 +142,11 @@ extern "system" fn owner_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPAR
         VIDEO_ERROR => pending(|events| {
             events.playback_error = Some((wparam, HRESULT(lparam.0 as i32)));
         }),
+        VIDEO_ENDED => pending(|events| events.playback_ended = Some(wparam.0)),
         VIDEO_READY => pending(|events| events.playback_ready = Some(wparam)),
         WM_DISPLAYCHANGE => pending(|events| events.display_changed = true),
         WM_TIMER if wparam.0 == PICTURE_TIMER => pending(|events| events.picture_timer = true),
+        WM_TIMER if wparam.0 == VIDEO_TIMER => pending(|events| events.video_timer = true),
         WM_CLOSE => unsafe {
             let _ = EndMenu();
             PostQuitMessage(0);
@@ -339,7 +347,29 @@ impl Tray {
         Ok(())
     }
 
-    fn menu(&self, paused: Option<bool>, fallback: POINT) -> Result<Action> {
+    fn set_state(&mut self, state: playback_state::State) {
+        let text = format!("LightShade · {}", state.text());
+        let mut tip = [0u16; 128];
+        for (out, code) in tip.iter_mut().take(127).zip(text.encode_utf16()) {
+            *out = code;
+        }
+        if self.0.szTip != tip {
+            self.0.szTip = tip;
+            let flags = self.0.uFlags;
+            self.0.uFlags = NIF_TIP;
+            unsafe {
+                let _ = Shell_NotifyIconW(NIM_MODIFY, &self.0);
+            }
+            self.0.uFlags = flags;
+        }
+    }
+
+    fn menu(
+        &self,
+        paused: Option<bool>,
+        state: playback_state::State,
+        fallback: POINT,
+    ) -> Result<Action> {
         const CHOOSE: usize = 1;
         const TOGGLE: usize = 2;
         const SETTINGS: usize = 3;
@@ -355,7 +385,13 @@ impl Tray {
         unsafe {
             let menu = Menu(CreatePopupMenu()?);
             AppendMenuW(menu.0, MF_STRING, CHOOSE, w!("更换壁纸…"))?;
-            let toggle_text = if paused == Some(true) {
+            let status: Vec<u16> = state.text().encode_utf16().chain([0]).collect();
+            AppendMenuW(menu.0, MF_STRING | MF_GRAYED, 0, PCWSTR(status.as_ptr()))?;
+            let toggle_text = if state == playback_state::State::Ended {
+                w!("重新播放视频")
+            } else if state == playback_state::State::Failed {
+                w!("重试视频")
+            } else if paused == Some(true) {
                 w!("恢复视频")
             } else {
                 w!("暂停视频")
@@ -474,6 +510,8 @@ thread_local! {
     static SETTINGS_MODE: Cell<usize> = const { Cell::new(0) };
     static SETTINGS_LOOP: Cell<bool> = const { Cell::new(true) };
     static SETTINGS_MUTE: Cell<bool> = const { Cell::new(true) };
+    static SETTINGS_FULLSCREEN: Cell<bool> = const { Cell::new(true) };
+    static SETTINGS_LOCK: Cell<bool> = const { Cell::new(true) };
     static SETTINGS_FONT: Cell<isize> = const { Cell::new(0) };
     static SETTINGS_HEADING_FONT: Cell<isize> = const { Cell::new(0) };
 }
@@ -666,7 +704,7 @@ unsafe extern "system" fn settings_proc(
                 w!("应用"),
                 WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_DEFPUSHBUTTON as u32),
                 298,
-                268,
+                334,
                 94,
                 34,
                 Some(hwnd),
@@ -680,7 +718,7 @@ unsafe extern "system" fn settings_proc(
                 w!("取消"),
                 WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_PUSHBUTTON as u32),
                 194,
-                268,
+                334,
                 94,
                 34,
                 Some(hwnd),
@@ -688,6 +726,51 @@ unsafe extern "system" fn settings_proc(
                 Some(instance),
                 None,
             );
+            for (id, label, x, checked) in [
+                (203, w!("全屏时暂停"), 32, SETTINGS_FULLSCREEN.get()),
+                (204, w!("锁屏时暂停"), 210, SETTINGS_LOCK.get()),
+            ] {
+                if let Ok(button) = CreateWindowExW(
+                    WINDOW_EX_STYLE::default(),
+                    w!("BUTTON"),
+                    label,
+                    WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32),
+                    x,
+                    230,
+                    170,
+                    30,
+                    Some(hwnd),
+                    Some(HMENU(id as *mut _)),
+                    Some(instance),
+                    None,
+                ) {
+                    SendMessageW(
+                        button,
+                        BM_SETCHECK,
+                        Some(WPARAM(usize::from(checked))),
+                        None,
+                    );
+                }
+            }
+            for (id, label, y) in [
+                (205, w!(""), 270),
+                (206, w!("退出后视频停止，图片壁纸继续显示。"), 296),
+            ] {
+                let _ = CreateWindowExW(
+                    WINDOW_EX_STYLE::default(),
+                    w!("STATIC"),
+                    label,
+                    WS_CHILD | WS_VISIBLE,
+                    24,
+                    y,
+                    384,
+                    28,
+                    Some(hwnd),
+                    Some(HMENU(id as *mut _)),
+                    Some(instance),
+                    None,
+                );
+            }
             let _ = EnumChildWindows(Some(hwnd), Some(style_settings_child), LPARAM(0));
             LRESULT(0)
         },
@@ -717,10 +800,16 @@ unsafe extern "system" fn settings_proc(
                 SETTINGS_LOOP.set(!SETTINGS_LOOP.get());
             } else if id == 202 {
                 SETTINGS_MUTE.set(!SETTINGS_MUTE.get());
+            } else if id == 203 {
+                SETTINGS_FULLSCREEN.set(!SETTINGS_FULLSCREEN.get());
+            } else if id == 204 {
+                SETTINGS_LOCK.set(!SETTINGS_LOCK.get());
             } else if id == 105 {
                 let flags = SETTINGS_MODE.get()
                     | (usize::from(SETTINGS_LOOP.get()) << 8)
-                    | (usize::from(SETTINGS_MUTE.get()) << 9);
+                    | (usize::from(SETTINGS_MUTE.get()) << 9)
+                    | (usize::from(SETTINGS_FULLSCREEN.get()) << 11)
+                    | (usize::from(SETTINGS_LOCK.get()) << 12);
                 unsafe {
                     let _ = PostMessageW(
                         Some(SETTINGS_OWNER.get()),
@@ -783,7 +872,7 @@ unsafe extern "system" fn style_settings_child(child: HWND, _: LPARAM) -> BOOL {
     true.into()
 }
 
-fn open_settings_window(owner: HWND, mode: usize, loop_playback: bool, mute: bool) -> Result<HWND> {
+fn open_settings_window(owner: HWND, mode: usize, video: &config::VideoSettings) -> Result<HWND> {
     unsafe {
         let module = GetModuleHandleW(PCWSTR::null())?;
         let instance = HINSTANCE(module.0);
@@ -800,8 +889,10 @@ fn open_settings_window(owner: HWND, mode: usize, loop_playback: bool, mute: boo
         }
         SETTINGS_OWNER.set(owner);
         SETTINGS_MODE.set(mode);
-        SETTINGS_LOOP.set(loop_playback);
-        SETTINGS_MUTE.set(mute);
+        SETTINGS_LOOP.set(video.loop_playback);
+        SETTINGS_MUTE.set(video.mute);
+        SETTINGS_FULLSCREEN.set(video.pause_on_fullscreen);
+        SETTINGS_LOCK.set(video.pause_on_lock);
         let window = CreateWindowExW(
             WS_EX_DLGMODALFRAME,
             SETTINGS_CLASS,
@@ -810,7 +901,7 @@ fn open_settings_window(owner: HWND, mode: usize, loop_playback: bool, mute: boo
             CW_USEDEFAULT,
             CW_USEDEFAULT,
             440,
-            350,
+            416,
             Some(owner),
             None,
             Some(instance),
@@ -936,6 +1027,16 @@ struct Playback {
     video: Video,
     window: DesktopWindow,
     ready: bool,
+    ended: bool,
+    paused: bool,
+}
+
+struct PendingVideo {
+    playback: Playback,
+    path: PathBuf,
+    settings: config::Settings,
+    started: Instant,
+    restoring: bool,
 }
 
 struct PicturePreview {
@@ -953,50 +1054,205 @@ struct App {
     crop_window: Option<crop::CropWindow>,
     video_path: Option<PathBuf>,
     playback: Option<Playback>,
+    pending_video: Option<PendingVideo>,
+    playback_fault: bool,
     picture_preview: Option<PicturePreview>,
     notifications: Option<Notifications>,
     paused: bool,
 }
 
 impl App {
-    fn update_playback(&mut self) -> Result<()> {
-        let Some(path) = &self.video_path else {
-            return Ok(());
-        };
-        if self.paused || LOCKED.get() || full_screen(self.owner) {
-            self.playback = None;
-        } else if !self
-            .playback
-            .as_ref()
-            .is_some_and(|active| active.window.is_alive())
-        {
-            self.playback = None;
-            let window = DesktopWindow::new()?;
-            let video = Video::new(
-                window.hwnd(),
-                path,
-                self.owner,
-                self.settings.video.loop_playback,
-                self.settings.video.mute,
-            )?;
-            self.playback = Some(Playback {
+    fn playback_state(&self) -> playback_state::State {
+        use playback_state::State;
+        if self.pending_video.is_some() {
+            return State::Loading;
+        }
+        if self.video_path.is_none() {
+            return State::Inactive;
+        }
+        if self.playback_fault {
+            return State::Failed;
+        }
+        playback_state::state(
+            self.paused,
+            LOCKED.get(),
+            full_screen(self.owner),
+            self.playback.as_ref().is_some_and(|p| p.ended),
+            &self.settings.video,
+        )
+    }
+
+    fn stage_video(
+        &mut self,
+        path: PathBuf,
+        candidate: config::Settings,
+        restoring: bool,
+    ) -> Result<()> {
+        video::validate(&path)?;
+        let window = DesktopWindow::new().map_err(|error| {
+            Error::new(
+                error.code(),
+                "Windows 桌面壁纸层不可用。请等待资源管理器恢复后重试，或重新启动资源管理器。",
+            )
+        })?;
+        let video = Video::new(
+            window.hwnd(),
+            &path,
+            self.owner,
+            candidate.video.loop_playback,
+            candidate.video.mute,
+        )?;
+        if unsafe { SetTimer(Some(self.owner), VIDEO_TIMER, 1000, None) } == 0 {
+            return Err(Error::from_thread());
+        }
+        self.pending_video = Some(PendingVideo {
+            playback: Playback {
                 video,
                 window,
                 ready: false,
-            });
+                ended: false,
+                paused: true,
+            },
+            path,
+            settings: candidate,
+            started: Instant::now(),
+            restoring,
+        });
+        self.notifications
+            .get_or_insert_with(|| Notifications::new(self.owner));
+        Ok(())
+    }
+
+    fn update_playback(&mut self) -> Result<()> {
+        if self.playback_fault {
+            return Ok(());
+        }
+        let Some(path) = self.video_path.clone() else {
+            return Ok(());
+        };
+        let should_pause = playback_state::state(
+            self.paused,
+            LOCKED.get(),
+            full_screen(self.owner),
+            self.playback.as_ref().is_some_and(|p| p.ended),
+            &self.settings.video,
+        )
+        .should_pause();
+        if let Some(playback) = &mut self.playback
+            && playback.window.is_alive()
+        {
+            if playback.ready && playback.paused != should_pause {
+                playback.video.set_paused(should_pause)?;
+                playback.paused = should_pause;
+            }
+            return Ok(());
+        }
+        if !self.playback_fault && self.pending_video.is_none() {
+            self.stage_video(path, self.settings.clone(), true)?;
         }
         Ok(())
     }
 
     fn update_or_pause(&mut self) {
         if let Err(error) = self.update_playback() {
-            self.paused = true;
+            self.playback_fault = true;
+            show_error(self.owner, "视频壁纸恢复失败。", &error);
+        }
+    }
+
+    fn accept_video(&mut self, id: usize) {
+        if !self
+            .pending_video
+            .as_ref()
+            .is_some_and(|v| v.playback.video.id() == id)
+        {
+            return;
+        }
+        let result = (|| {
+            let pending = self.pending_video.as_ref().unwrap();
+            pending
+                .playback
+                .video
+                .update_layout(pending.playback.window.hwnd())?;
+            let manual = pending.restoring && self.paused;
+            let should_pause = playback_state::state(
+                manual,
+                LOCKED.get(),
+                full_screen(self.owner),
+                false,
+                &pending.settings.video,
+            )
+            .should_pause();
+            pending.playback.video.set_paused(should_pause)?;
+            pending.playback.window.show()?;
+            Ok(should_pause)
+        })();
+        match result {
+            Ok(paused) => {
+                let mut candidate = self.pending_video.take().unwrap();
+                candidate.playback.ready = true;
+                candidate.playback.paused = paused;
+                self.clear_picture_preview();
+                self.playback = Some(candidate.playback);
+                if !candidate.restoring {
+                    self.paused = false;
+                }
+                self.playback_fault = false;
+                self.video_path = Some(candidate.path.clone());
+                self.settings = candidate.settings;
+                self.record_media(&candidate.path);
+                self.save_settings();
+            }
+            Err(error) => self.video_error(id, error),
+        }
+    }
+
+    fn video_error(&mut self, id: usize, error: Error) {
+        if self
+            .pending_video
+            .as_ref()
+            .is_some_and(|v| v.playback.video.id() == id)
+        {
+            let restoring = self.pending_video.take().unwrap().restoring;
+            if restoring {
+                self.playback_fault = true;
+            }
             show_error(
                 self.owner,
-                "视频壁纸启动失败。请确认桌面和视频可用。",
+                "新视频无法播放，已保留之前的壁纸。请尝试本地 H.264 编码的 MP4。",
+                &error,
+            );
+        } else if self.playback.as_ref().is_some_and(|v| v.video.id() == id) {
+            if let Some(active) = &mut self.playback {
+                let _ = active.video.set_paused(true);
+                active.paused = true;
+            }
+            self.playback_fault = true;
+            show_error(
+                self.owner,
+                "视频播放中断。请检查文件或重新选择视频。",
                 &error,
             );
         }
+    }
+
+    fn toggle_video(&mut self) {
+        if self.playback_fault {
+            self.playback_fault = false;
+            self.playback = None;
+            self.paused = false;
+        } else if let Some(active) = &mut self.playback {
+            if active.ended {
+                let _ = active.video.restart();
+                active.ended = false;
+                self.paused = false;
+            } else {
+                self.paused = !self.paused;
+            }
+        } else {
+            self.paused = !self.paused;
+        }
+        self.update_or_pause();
     }
 
     fn record_media(&mut self, path: &Path) {
@@ -1036,12 +1292,7 @@ impl App {
             config::ImageDisplayMode::Stretch => 3,
             config::ImageDisplayMode::Crop => 4,
         };
-        match open_settings_window(
-            self.owner,
-            mode,
-            self.settings.video.loop_playback,
-            self.settings.video.mute,
-        ) {
+        match open_settings_window(self.owner, mode, &self.settings.video) {
             Ok(window) => self.settings_window = Some(window),
             Err(error) => show_error(self.owner, "无法打开设置窗口。", &error),
         }
@@ -1102,6 +1353,8 @@ impl App {
         };
         candidate.video.loop_playback = flags & (1 << 8) != 0;
         candidate.video.mute = flags & (1 << 9) != 0;
+        candidate.video.pause_on_fullscreen = flags & (1 << 11) != 0;
+        candidate.video.pause_on_lock = flags & (1 << 12) != 0;
         if let Some(media) = &candidate.current_media {
             let path = PathBuf::from(&media.path);
             if let Err(error) = self.apply_candidate(path, candidate) {
@@ -1198,29 +1451,19 @@ impl App {
             ));
         }
         if is_video(&path) {
-            let window = DesktopWindow::new()?;
-            let video = Video::new(
-                window.hwnd(),
-                &path,
-                self.owner,
-                candidate.video.loop_playback,
-                candidate.video.mute,
-            )?;
-            self.clear_picture_preview();
-            self.playback = Some(Playback {
-                video,
-                window,
-                ready: false,
-            });
-            self.video_path = Some(path.clone());
-            self.paused = false;
-            self.notifications
-                .get_or_insert_with(|| Notifications::new(self.owner));
-            self.settings = candidate;
-            self.record_media(&path);
-            self.save_settings();
-            self.update_or_pause();
-            return Ok(());
+            if self.video_path.as_ref() == Some(&path)
+                && let Some(playback) = &self.playback
+            {
+                playback
+                    .video
+                    .configure(candidate.video.loop_playback, candidate.video.mute)?;
+                self.pending_video = None;
+                self.settings = candidate;
+                self.save_settings();
+                self.update_or_pause();
+                return Ok(());
+            }
+            return self.stage_video(path, candidate, false);
         }
         let target = crop::primary_target()?;
         let background = COLORREF(unsafe { GetSysColor(COLOR_BACKGROUND) });
@@ -1266,6 +1509,11 @@ impl App {
         apply_picture(&display_path, &candidate.image.mode)?;
         self.clear_picture_preview();
         self.playback = None;
+        self.pending_video = None;
+        self.playback_fault = false;
+        unsafe {
+            let _ = KillTimer(Some(self.owner), VIDEO_TIMER);
+        }
         self.video_path = None;
         self.notifications = None;
         LOCKED.set(false);
@@ -1320,16 +1568,6 @@ impl App {
         } else if preview.handoff_at.is_none() && system_picture_matches(&preview.path) {
             preview.handoff_at = Some(now + PICTURE_HANDOFF_GRACE);
         }
-    }
-
-    fn playback_failed(&mut self, error: Error) {
-        self.paused = true;
-        self.playback = None;
-        show_error(
-            self.owner,
-            "视频播放失败。请尝试本地 H.264 编码的 MP4。",
-            &error,
-        );
     }
 }
 
@@ -1440,6 +1678,8 @@ fn run() -> Result<()> {
         crop_window: None,
         video_path: None,
         playback: None,
+        pending_video: None,
+        playback_fault: false,
         picture_preview: None,
         notifications: None,
         paused: false,
@@ -1494,7 +1734,11 @@ fn run() -> Result<()> {
         }
         let events = PENDING.replace(Pending::EMPTY);
         let action = if let Some(point) = events.menu_at {
-            tray.menu(app.video_path.as_ref().map(|_| app.paused), point)?
+            tray.menu(
+                app.video_path.as_ref().map(|_| app.paused),
+                app.playback_state(),
+                point,
+            )?
         } else if events.choose {
             Action::Choose
         } else {
@@ -1504,11 +1748,7 @@ fn run() -> Result<()> {
             Action::Exit => return Ok(()),
             Action::Choose => app.change(),
             Action::Settings => app.open_settings(),
-            Action::Toggle if app.video_path.is_some() => {
-                app.paused = !app.paused;
-                app.update_or_pause();
-                app.save_settings();
-            }
+            Action::Toggle if app.video_path.is_some() => app.toggle_video(),
             _ => {}
         }
         if let Some(flags) = events.image_mode {
@@ -1530,32 +1770,63 @@ fn run() -> Result<()> {
         } else if events.picture_timer {
             app.update_picture_preview();
         }
-        if let Some((failed, code)) = events.playback_error
-            && app
-                .playback
-                .as_ref()
-                .is_some_and(|active| active.window.hwnd().0 as usize == failed.0)
+        if let Some((failed, code)) = events.playback_error {
+            app.video_error(
+                failed.0,
+                Error::from(if code.is_err() { code } else { E_FAIL }),
+            );
+        }
+        if let Some(ready) = events.playback_ready {
+            app.accept_video(ready.0);
+        }
+        if let Some(ended) = events.playback_ended
+            && let Some(active) = &mut app.playback
+            && active.video.id() == ended
+            && !app.settings.video.loop_playback
         {
-            let code = if code.is_err() { code } else { E_FAIL };
-            app.playback_failed(Error::from(code));
+            active.ended = true;
         }
-        if let Some(active) = &mut app.playback {
-            let ready = events
-                .playback_ready
-                .is_some_and(|hwnd| active.window.hwnd().0 as usize == hwnd.0);
-            active.ready |= ready;
-            if events.display_changed {
-                let _ = active.window.resize();
+        if events.display_changed {
+            if let Some(active) = &app.playback {
+                let result = active
+                    .window
+                    .resize()
+                    .and_then(|()| active.video.update_layout(active.window.hwnd()));
+                if let Err(error) = result {
+                    app.video_error(active.video.id(), error);
+                }
             }
-            if active.ready
-                && (ready || events.display_changed)
-                && let Err(error) = active.video.update_layout(active.window.hwnd())
+            if let Some(pending) = &app.pending_video {
+                let _ = pending.playback.window.resize();
+            }
+        }
+        if events.video_timer {
+            if let Some(pending) = &app.pending_video
+                && pending.started.elapsed() > Duration::from_secs(30)
             {
-                app.playback_failed(error);
+                app.video_error(
+                    pending.playback.video.id(),
+                    Error::new(E_FAIL, "视频加载超时，请检查本地文件和编码。"),
+                );
             }
         }
-        if events.refresh || events.shell_changed || events.display_changed {
+        if events.refresh
+            || events.shell_changed
+            || events.display_changed
+            || events.video_timer
+            || events.playback_ended.is_some()
+        {
             app.update_or_pause();
+        }
+        let state = app.playback_state();
+        tray.set_state(state);
+        if let Some(window) = app.settings_window {
+            unsafe {
+                if let Ok(label) = GetDlgItem(Some(window), 205) {
+                    let text: Vec<u16> = state.text().encode_utf16().chain([0]).collect();
+                    let _ = SetWindowTextW(label, PCWSTR(text.as_ptr()));
+                }
+            }
         }
     }
 }
