@@ -4,6 +4,7 @@ mod config;
 mod crop;
 mod crop_geometry;
 mod desktop;
+mod image_assignment;
 mod library;
 mod monitors;
 mod picture;
@@ -1371,6 +1372,7 @@ impl App {
         for action in actions {
             use library::Action;
             match action {
+                Action::MonitorImage { target, choose } => self.edit_monitor_image(target, choose),
                 Action::Close => {
                     self.library_window = None;
                     break;
@@ -1605,6 +1607,7 @@ impl App {
                 self.settings.image.crop_lock_to_monitor,
                 COLORREF(unsafe { GetSysColor(COLOR_BACKGROUND) }),
                 target,
+                config::ImageDisplayMode::Crop,
             )
         })();
         match opened {
@@ -1660,25 +1663,241 @@ impl App {
             if picture::source_identity(&selection.path)? != selection.source_id {
                 return Err(Error::new(E_FAIL, "源图已更改，请取消后重新打开裁剪。"));
             }
-            let target = crop::primary_target()?;
-            if target.size != selection.target.size || target.id != selection.target.id {
+            let connected = monitors::enumerate()?;
+            let monitor = connected
+                .iter()
+                .find(|monitor| monitor.id == selection.target.id)
+                .ok_or_else(|| {
+                    Error::new(E_FAIL, "预览的显示器已断开，请取消并重新选择显示器。")
+                })?;
+            if monitor.size() != selection.target.size {
                 return Err(Error::new(
                     E_FAIL,
-                    "主屏已改变，请根据更新后的比例重新确认裁剪。",
+                    "显示器分辨率已改变，请根据更新后的预览重新确认。",
                 ));
             }
-            let mut candidate = self.settings.clone();
-            candidate.image.mode = config::ImageDisplayMode::Crop;
-            candidate.image.crop = Some(selection.crop);
-            candidate.image.crop_source_id = Some(selection.source_id);
-            candidate.image.crop_monitor_id = Some(selection.target.id);
-            candidate.image.crop_lock_to_monitor = selection.lock_ratio;
-            self.apply_candidate(selection.path, candidate)
+            self.apply_monitor_selection(selection, &connected)
         })();
         match result {
             Ok(()) => self.crop_window = None,
             Err(error) => show_error(hwnd, "裁剪应用失败；当前壁纸保持不变。", &error),
         }
+    }
+
+    fn edit_monitor_image(&mut self, target: Option<String>, choose: bool) {
+        if let Some(window) = &self.crop_window {
+            window.show();
+            return;
+        }
+        let result = (|| {
+            let connected = monitors::enumerate()?;
+            if let Some(id) = target.as_deref() {
+                image_assignment::selected(&connected, Some(id))?;
+            }
+            let monitor = monitors::target(&connected, target.as_deref()).ok_or(E_FAIL)?;
+            let assignment = self
+                .settings
+                .monitor_assignments
+                .iter()
+                .find(|entry| entry.id == monitor.id);
+            let path = if choose {
+                let owner = self
+                    .library_window
+                    .as_ref()
+                    .map_or(self.owner, |window| window.hwnd());
+                let Some(path) = choose_file(owner)? else {
+                    return Ok(());
+                };
+                path
+            } else {
+                assignment
+                    .and_then(|entry| entry.media_path.as_ref())
+                    .cloned()
+                    .or_else(|| {
+                        self.settings
+                            .current_media
+                            .as_ref()
+                            .filter(|item| item.kind == config::MediaKind::Image)
+                            .map(|item| item.path.clone())
+                    })
+                    .map(PathBuf::from)
+                    .ok_or_else(|| {
+                        Error::new(
+                            E_INVALIDARG,
+                            "此屏幕尚无应用内的图片记录，请先为屏幕选择图片。",
+                        )
+                    })?
+            };
+            if !slideshow::is_image(&path) {
+                return Err(Error::new(E_INVALIDARG, "请选择 JPG、PNG 或 BMP 图片。"));
+            }
+            let image = if choose {
+                config::ImageSettings {
+                    mode: config::ImageDisplayMode::Fill,
+                    ..Default::default()
+                }
+            } else {
+                assignment
+                    .map(image_assignment::settings)
+                    .unwrap_or_else(|| self.settings.image.clone())
+            };
+            let initial = (image.crop_source_id.as_deref()
+                == Some(picture::source_identity(&path)?.as_str()))
+            .then_some(image.crop)
+            .flatten();
+            let preview = crop::CropWindow::open(
+                self.owner,
+                &path,
+                initial,
+                image.crop_lock_to_monitor,
+                COLORREF(unsafe { GetSysColor(COLOR_BACKGROUND) }),
+                crop::Target {
+                    id: monitor.id.clone(),
+                    size: monitor.size(),
+                    name: monitor.name.clone(),
+                    all_screens: target.is_none(),
+                },
+                image.mode,
+            )?;
+            self.crop_window = Some(preview);
+            Ok(())
+        })();
+        if let Err(error) = result {
+            show_error(self.owner, "无法预览显示器图片。", &error);
+        }
+    }
+
+    fn apply_monitor_selection(
+        &mut self,
+        selection: crop::Selection,
+        connected: &[monitors::Monitor],
+    ) -> Result<()> {
+        let target = if selection.target.all_screens {
+            None
+        } else {
+            Some(selection.target.id.as_str())
+        };
+        let image = config::ImageSettings {
+            mode: selection.mode,
+            crop: Some(selection.crop),
+            crop_source_id: Some(selection.source_id),
+            crop_monitor_id: Some(selection.target.id.clone()),
+            crop_lock_to_monitor: selection.lock_ratio,
+        };
+        let locations = self
+            .locations
+            .as_ref()
+            .ok_or_else(|| Error::new(E_FAIL, "用户缓存目录不可用，无法生成显示器图片。"))?;
+        let mut candidate = self.settings.clone();
+        if !candidate.per_monitor_images {
+            candidate.monitor_assignments.clear();
+        }
+        image_assignment::assign(
+            &mut candidate.monitor_assignments,
+            connected,
+            target,
+            &selection.path,
+            &image,
+        )?;
+        let mut outputs = Vec::new();
+        for monitor in image_assignment::selected(connected, target)? {
+            let assignment = candidate
+                .monitor_assignments
+                .iter_mut()
+                .find(|entry| entry.id == monitor.id)
+                .ok_or(E_FAIL)?;
+            let output = image_assignment::prepare(
+                assignment,
+                monitor,
+                &locations.cache_dir,
+                COLORREF(unsafe { GetSysColor(COLOR_BACKGROUND) }),
+            )?;
+            outputs.push((monitor.id.clone(), output));
+        }
+        wallpaper::apply_targets(&outputs)?;
+        self.clear_picture_preview();
+        self.pending_video = None;
+        self.playback = None;
+        self.video_path = None;
+        self.playback_fault = false;
+        self.notifications = None;
+        unsafe {
+            let _ = KillTimer(Some(self.owner), VIDEO_TIMER);
+        }
+        candidate.per_monitor_images = true;
+        candidate.image = image;
+        candidate.slideshow.running = false;
+        self.settings = candidate;
+        self.record_media(&selection.path);
+        self.save_settings();
+        Ok(())
+    }
+
+    fn restore_monitor_images(&mut self) -> Result<Vec<String>> {
+        let connected = monitors::enumerate()?;
+        let locations = self
+            .locations
+            .as_ref()
+            .ok_or_else(|| Error::new(E_FAIL, "用户缓存目录不可用。"))?;
+        let mut candidate = self.settings.clone();
+        let mut outputs = Vec::new();
+        let mut warnings = Vec::new();
+        let fallback = candidate
+            .current_media
+            .as_ref()
+            .filter(|item| item.kind == config::MediaKind::Image && Path::new(&item.path).is_file())
+            .map(|item| item.path.clone());
+        for monitor in &connected {
+            let found = candidate
+                .monitor_assignments
+                .iter()
+                .position(|entry| entry.id == monitor.id);
+            if found.is_none() {
+                if let Some(path) = &fallback {
+                    let image = config::ImageSettings {
+                        mode: config::ImageDisplayMode::Fill,
+                        ..Default::default()
+                    };
+                    image_assignment::assign(
+                        &mut candidate.monitor_assignments,
+                        &connected,
+                        Some(&monitor.id),
+                        Path::new(path),
+                        &image,
+                    )?;
+                    warnings.push(format!("{} 是新显示器，已使用当前图片填充。", monitor.name));
+                } else {
+                    continue;
+                }
+            }
+            let entry = candidate
+                .monitor_assignments
+                .iter_mut()
+                .find(|entry| entry.id == monitor.id)
+                .ok_or(E_FAIL)?;
+            match image_assignment::prepare(
+                entry,
+                monitor,
+                &locations.cache_dir,
+                COLORREF(unsafe { GetSysColor(COLOR_BACKGROUND) }),
+            ) {
+                Ok(path) => outputs.push((monitor.id.clone(), path)),
+                Err(error) => {
+                    warnings.push(format!("{} 恢复失败，保留原壁纸：{error}", monitor.name))
+                }
+            }
+        }
+        for entry in &candidate.monitor_assignments {
+            if !connected.iter().any(|monitor| monitor.id == entry.id) {
+                warnings.push("一台已配置显示器已断开；保留其设置，连接后恢复。".into());
+            }
+        }
+        if !outputs.is_empty() {
+            wallpaper::apply_targets(&outputs)?;
+        }
+        self.settings = candidate;
+        self.save_settings();
+        Ok(warnings)
     }
 
     fn save_settings(&self) {
@@ -1806,6 +2025,7 @@ impl App {
                 expires_at: Instant::now() + PICTURE_MAX_LIFETIME,
             });
         }
+        candidate.per_monitor_images = false;
         self.settings = candidate;
         self.record_media(&path);
         self.save_settings();
@@ -1977,6 +2197,23 @@ fn run() -> Result<()> {
     }
     match path {
         Some(path) => app.apply_manual(path),
+        None if app.settings.per_monitor_images
+            && app
+                .settings
+                .current_media
+                .as_ref()
+                .is_none_or(|media| media.kind == config::MediaKind::Image) =>
+        {
+            match app.restore_monitor_images() {
+                Ok(warnings) if !warnings.is_empty() => show_error(
+                    owner,
+                    "显示器图片恢复提示。",
+                    &Error::new(E_FAIL, warnings.join("\n")),
+                ),
+                Err(error) => show_error(owner, "无法恢复显示器图片。", &error),
+                _ => {}
+            }
+        }
         None => {
             let restored = app
                 .settings
@@ -2085,6 +2322,21 @@ fn run() -> Result<()> {
         if events.shell_changed {
             let _ = tray.add();
             app.playback = None;
+        }
+        if (events.display_changed || events.shell_changed)
+            && app.settings.per_monitor_images
+            && app.video_path.is_none()
+            && app.pending_video.is_none()
+        {
+            match app.restore_monitor_images() {
+                Ok(warnings) if !warnings.is_empty() => show_error(
+                    owner,
+                    "显示器布局已改变。",
+                    &Error::new(E_FAIL, warnings.join("\n")),
+                ),
+                Err(error) => show_error(owner, "显示器图片恢复失败。", &error),
+                _ => {}
+            }
         }
         if events.display_changed
             && let Some(window) = &mut app.library_window

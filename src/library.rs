@@ -33,6 +33,10 @@ pub enum Action {
     Pause,
     Next,
     Close,
+    MonitorImage {
+        target: Option<String>,
+        choose: bool,
+    },
 }
 pub struct Window {
     hwnd: HWND,
@@ -233,7 +237,7 @@ impl Window {
     fn resize_for_dpi(&self, dpi: u32) -> Result<()> {
         let mut rect = RECT {
             right: (912 * dpi / 96) as i32,
-            bottom: (690 * dpi / 96) as i32,
+            bottom: (660 * dpi / 96) as i32,
             ..Default::default()
         };
         unsafe {
@@ -359,7 +363,48 @@ fn controls() -> Vec<(
             WS_VSCROLL | WINDOW_STYLE(LBS_NOINTEGRALHEIGHT as u32),
             (24, 580, 864, 86),
         ),
+        (
+            520,
+            w!("BUTTON"),
+            "为此屏幕选图…",
+            button,
+            (24, 680, 180, 34),
+        ),
+        (
+            521,
+            w!("BUTTON"),
+            "编辑此屏幕图片…",
+            button,
+            (218, 680, 180, 34),
+        ),
+        (
+            522,
+            w!("BUTTON"),
+            "为全部屏幕选图…",
+            button,
+            (412, 680, 180, 34),
+        ),
     ]
+    .into_iter()
+    .map(|(id, class, text, style, (x, y, w, h))| {
+        (
+            id,
+            class,
+            text,
+            style,
+            (
+                x,
+                if y >= 350 { y - 70 } else { y },
+                w,
+                if id == RECENT || id == PLAYLIST {
+                    220
+                } else {
+                    h
+                },
+            ),
+        )
+    })
+    .collect()
 }
 fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain([0]).collect()
@@ -461,6 +506,25 @@ unsafe extern "system" fn window_proc(
                         502 => Some(Action::RemoveRecent(paths)),
                         _ => Some(Action::AddRecent(paths)),
                     }
+                }
+                520 | 521 | 522 => {
+                    let selected = unsafe {
+                        GetDlgItem(Some(hwnd), 414)
+                            .ok()
+                            .map_or(-1, |list| SendMessageW(list, LB_GETCURSEL, None, None).0)
+                    };
+                    let target = if wparam.0 & 0xffff == 522 {
+                        None
+                    } else {
+                        state
+                            .monitors
+                            .get(selected.max(0) as usize)
+                            .map(|monitor| monitor.id.clone())
+                    };
+                    Some(Action::MonitorImage {
+                        target,
+                        choose: wparam.0 & 0xffff != 521,
+                    })
                 }
                 503 => Some(Action::ClearRecent),
                 504 => Some(Action::AddFiles),

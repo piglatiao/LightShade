@@ -31,6 +31,8 @@ pub struct Settings {
     #[serde(default)]
     pub monitor_assignments: Vec<MonitorAssignment>,
     #[serde(default)]
+    pub per_monitor_images: bool,
+    #[serde(default)]
     pub startup_enabled: bool,
     #[serde(default)]
     pub close_behavior: CloseBehavior,
@@ -156,7 +158,34 @@ pub struct MonitorAssignment {
     #[serde(default)]
     pub mode: ImageDisplayMode,
     #[serde(default)]
-    pub crop: Option<CropRectSerde>,
+    #[serde(deserialize_with = "read_monitor_crop")]
+    pub crop: Option<CropRect>,
+    #[serde(default = "default_true")]
+    pub crop_lock_to_monitor: bool,
+    #[serde(default)]
+    pub source_id: Option<String>,
+}
+
+fn read_monitor_crop<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<CropRect>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Compatible {
+        Normalized(CropRect),
+        Millionths(CropRectSerde),
+    }
+    Ok(
+        Option::<Compatible>::deserialize(deserializer)?.map(|crop| match crop {
+            Compatible::Normalized(crop) => crop,
+            Compatible::Millionths(crop) => CropRect {
+                x: crop.x_millionths as f32 / 1_000_000.0,
+                y: crop.y_millionths as f32 / 1_000_000.0,
+                width: crop.width_millionths as f32 / 1_000_000.0,
+                height: crop.height_millionths as f32 / 1_000_000.0,
+            },
+        }),
+    )
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -186,6 +215,7 @@ impl Default for Settings {
             video: VideoSettings::default(),
             slideshow: SlideshowSettings::default(),
             monitor_assignments: Vec::new(),
+            per_monitor_images: false,
             startup_enabled: false,
             close_behavior: CloseBehavior::default(),
         }

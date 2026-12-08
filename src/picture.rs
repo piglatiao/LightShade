@@ -189,7 +189,25 @@ impl Picture {
     }
     // Reuse the decoded preview during dragging instead of decoding the source on each move.
     pub fn paint_crop(&self, dc: HDC, crop: CropRect, bounds: RECT) {
+        self.paint_mode(dc, crop, bounds, DWPOS_FIT);
+    }
+    pub fn paint_mode(
+        &self,
+        dc: HDC,
+        mut crop: CropRect,
+        bounds: RECT,
+        position: DESKTOP_WALLPAPER_POSITION,
+    ) {
         fill(dc, bounds, self.background);
+        if position == DWPOS_FILL {
+            crop = crop.fit_aspect(crate::crop_geometry::normalized_aspect(
+                self.source_size,
+                (
+                    (bounds.right - bounds.left).max(1) as u32,
+                    (bounds.bottom - bounds.top).max(1) as u32,
+                ),
+            ));
+        }
         let Ok(source) = crop_to_pixels(
             crop,
             self.destination.Width as u32,
@@ -200,10 +218,18 @@ impl Picture {
         let Ok(full_source) = crop_to_pixels(crop, self.source_size.0, self.source_size.1) else {
             return;
         };
-        let dest = fit_inside(
-            (bounds.right - bounds.left, bounds.bottom - bounds.top),
-            (full_source.Width, full_source.Height),
-        );
+        let dest = if position == DWPOS_STRETCH {
+            WICRect {
+                Width: bounds.right - bounds.left,
+                Height: bounds.bottom - bounds.top,
+                ..Default::default()
+            }
+        } else {
+            fit_inside(
+                (bounds.right - bounds.left, bounds.bottom - bounds.top),
+                (full_source.Width, full_source.Height),
+            )
+        };
         unsafe {
             let old = SetStretchBltMode(dc, HALFTONE);
             StretchDIBits(
@@ -274,11 +300,23 @@ pub fn crop_cache(
     size: (u32, u32),
     background: COLORREF,
 ) -> Result<PathBuf> {
+    render_cache(source, directory, Some(crop), DWPOS_FIT, size, background)
+}
+
+pub fn render_cache(
+    source: &Path,
+    directory: &Path,
+    crop: Option<CropRect>,
+    position: DESKTOP_WALLPAPER_POSITION,
+    size: (u32, u32),
+    background: COLORREF,
+) -> Result<PathBuf> {
+    let crop = crop.unwrap_or(CropRect::FULL);
     let crop = crop.clamped().ok_or(E_INVALIDARG)?;
     checked_bytes(size)?;
     let identity = source_identity(source)?;
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    ("crop-v2", &identity, size, background.0).hash(&mut hasher);
+    ("image-v3", &identity, position.0, size, background.0).hash(&mut hasher);
     for value in [crop.x, crop.y, crop.width, crop.height] {
         value.to_bits().hash(&mut hasher);
     }
@@ -287,7 +325,7 @@ pub fn crop_cache(
     if valid_cache(&destination, size) {
         return Ok(destination);
     }
-    let picture = Picture::render(source, size, DWPOS_FIT, Some(crop), background)?;
+    let picture = Picture::render(source, size, position, Some(crop), background)?;
     if source_identity(source)? != identity {
         return Err(Error::new(E_FAIL, "图片在裁剪期间已更改，请重新打开裁剪。"));
     }
@@ -515,6 +553,98 @@ mod tests {
         picture.pixels[(y * picture.destination.Width as usize + x) * 4..][..4]
             .try_into()
             .unwrap()
+    }
+    #[test]
+    fn per_monitor_modes_generate_distinct_exact_size_outputs() {
+        let _com = Apartment::new();
+        let files = Workspace::new();
+        let source = files.fixture(
+            "shared.png",
+            include_bytes!("../tests/fixtures/two-colors.png"),
+        );
+        let background = COLORREF(0x0000ff00);
+        let directory = files.0.join("cache");
+        let fill =
+            render_cache(&source, &directory, None, DWPOS_FILL, (16, 16), background).unwrap();
+        let fit = render_cache(&source, &directory, None, DWPOS_FIT, (16, 16), background).unwrap();
+        let stretch = render_cache(
+            &source,
+            &directory,
+            None,
+            DWPOS_STRETCH,
+            (16, 16),
+            background,
+        )
+        .unwrap();
+        assert_ne!(fill, fit);
+        assert_ne!(fill, stretch);
+        let fit = Picture::load(&fit, (16, 16), DWPOS_STRETCH, COLORREF(0)).unwrap();
+        assert_eq!(pixel(&fit, 4, 0), [0, 255, 0, 255]);
+        let fill = Picture::load(&fill, (16, 16), DWPOS_STRETCH, COLORREF(0)).unwrap();
+        assert_eq!(pixel(&fill, 1, 0), [0, 0, 255, 255]);
+        assert_eq!(pixel(&fill, 14, 0), [255, 0, 0, 255]);
+        let mut assignments = Vec::new();
+        let monitors = vec![
+            crate::monitors::Monitor {
+                id: "A".into(),
+                name: "wide".into(),
+                bounds: RECT {
+                    left: 0,
+                    top: 0,
+                    right: 320,
+                    bottom: 180,
+                },
+                primary: true,
+                dpi: 144,
+            },
+            crate::monitors::Monitor {
+                id: "B".into(),
+                name: "tall".into(),
+                bounds: RECT {
+                    left: 320,
+                    top: 0,
+                    right: 500,
+                    bottom: 320,
+                },
+                primary: false,
+                dpi: 96,
+            },
+        ];
+        let settings = crate::config::ImageSettings {
+            mode: crate::config::ImageDisplayMode::Crop,
+            crop: Some(CropRect::FULL),
+            ..Default::default()
+        };
+        crate::image_assignment::assign(&mut assignments, &monitors, None, &source, &settings)
+            .unwrap();
+        let a = crate::image_assignment::prepare(
+            &mut assignments[0],
+            &monitors[0],
+            &directory,
+            background,
+        )
+        .unwrap();
+        let b = crate::image_assignment::prepare(
+            &mut assignments[1],
+            &monitors[1],
+            &directory,
+            background,
+        )
+        .unwrap();
+        assert_ne!(a, b);
+        assert_ne!(assignments[0].crop, assignments[1].crop);
+        for (path, size) in [(a, (320, 180)), (b, (180, 320))] {
+            assert_eq!(
+                Picture::load(&path, size, DWPOS_STRETCH, COLORREF(0))
+                    .unwrap()
+                    .source_size(),
+                size
+            );
+        }
+        assert_eq!(
+            fs::read(source).unwrap(),
+            include_bytes!("../tests/fixtures/two-colors.png")
+        );
     }
     #[test]
     fn png_bmp_jpeg_decode_and_exif_orientation_agree_with_pixels() {
