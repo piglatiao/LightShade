@@ -18,7 +18,11 @@ use windows::Win32::{
     Foundation::*,
     Graphics::{
         Dwm::{DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute},
-        Gdi::{COLOR_BACKGROUND, COLOR_WINDOW, GetSysColor, GetSysColorBrush, UpdateWindow},
+        Gdi::{
+            CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, COLOR_BACKGROUND, COLOR_WINDOW, CreateFontW,
+            DEFAULT_CHARSET, DEFAULT_PITCH, DeleteObject, FW_NORMAL, GetSysColor, GetSysColorBrush,
+            HGDIOBJ, OUT_DEFAULT_PRECIS, UpdateWindow,
+        },
     },
     System::{
         Com::{
@@ -35,12 +39,15 @@ use windows::Win32::{
     },
     UI::{
         Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent},
-        HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext},
+        HiDpi::{
+            DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow,
+            SetProcessDpiAwarenessContext,
+        },
         Shell::{Common::COMDLG_FILTERSPEC, *},
         WindowsAndMessaging::*,
     },
 };
-use windows::core::{Error, HRESULT, PCWSTR, Result, w};
+use windows::core::{BOOL, Error, HRESULT, PCWSTR, Result, w};
 
 const WINDOW_CLASS: PCWSTR = w!("LightShade.Control.2B2703D7");
 const SETTINGS_CLASS: PCWSTR = w!("LightShade.Settings.2B2703D7");
@@ -472,6 +479,8 @@ thread_local! {
     static SETTINGS_MODE: Cell<usize> = const { Cell::new(0) };
     static SETTINGS_LOOP: Cell<bool> = const { Cell::new(true) };
     static SETTINGS_MUTE: Cell<bool> = const { Cell::new(true) };
+    static SETTINGS_FONT: Cell<isize> = const { Cell::new(0) };
+    static SETTINGS_HEADING_FONT: Cell<isize> = const { Cell::new(0) };
 }
 
 unsafe extern "system" fn settings_proc(
@@ -486,17 +495,67 @@ unsafe extern "system" fn settings_proc(
                 return LRESULT(-1);
             };
             let instance = HINSTANCE(module.0);
+            let dpi = GetDpiForWindow(hwnd).max(96) as i32;
+            let font_height = -((10 * dpi + 36) / 72);
+            let normal_font = CreateFontW(
+                font_height,
+                0,
+                0,
+                0,
+                FW_NORMAL.0 as i32,
+                0,
+                0,
+                0,
+                DEFAULT_CHARSET,
+                OUT_DEFAULT_PRECIS,
+                CLIP_DEFAULT_PRECIS,
+                CLEARTYPE_QUALITY,
+                DEFAULT_PITCH.0 as u32,
+                w!("Microsoft YaHei UI"),
+            );
+            let heading_font = CreateFontW(
+                -((11 * dpi + 36) / 72),
+                0,
+                0,
+                0,
+                600,
+                0,
+                0,
+                0,
+                DEFAULT_CHARSET,
+                OUT_DEFAULT_PRECIS,
+                CLIP_DEFAULT_PRECIS,
+                CLEARTYPE_QUALITY,
+                DEFAULT_PITCH.0 as u32,
+                w!("Microsoft YaHei UI"),
+            );
+            SETTINGS_FONT.set(normal_font.0 as isize);
+            SETTINGS_HEADING_FONT.set(heading_font.0 as isize);
             let _ = CreateWindowExW(
                 WINDOW_EX_STYLE::default(),
                 w!("STATIC"),
                 w!("图片显示方式"),
                 WS_CHILD | WS_VISIBLE,
                 24,
-                16,
-                340,
-                24,
+                18,
+                360,
+                28,
                 Some(hwnd),
+                Some(HMENU(110 as *mut _)),
+                Some(instance),
                 None,
+            );
+            let _ = CreateWindowExW(
+                WINDOW_EX_STYLE::default(),
+                w!("STATIC"),
+                w!("视频播放"),
+                WS_CHILD | WS_VISIBLE,
+                24,
+                166,
+                360,
+                22,
+                Some(hwnd),
+                Some(HMENU(111 as *mut _)),
                 Some(instance),
                 None,
             );
@@ -520,10 +579,10 @@ unsafe extern "system" fn settings_proc(
                         } else {
                             WINDOW_STYLE::default()
                         },
+                    32 + (index % 2) as i32 * 180,
+                    60 + (index / 2) as i32 * 42,
+                    170,
                     32,
-                    42 + index as i32 * 27,
-                    330,
-                    26,
                     Some(hwnd),
                     Some(HMENU(id as *mut _)),
                     Some(instance),
@@ -540,9 +599,9 @@ unsafe extern "system" fn settings_proc(
                 w!("视频循环播放"),
                 WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_AUTOCHECKBOX as u32),
                 32,
-                156,
-                150,
-                26,
+                194,
+                160,
+                32,
                 Some(hwnd),
                 Some(HMENU(201 as *mut _)),
                 Some(instance),
@@ -561,10 +620,10 @@ unsafe extern "system" fn settings_proc(
                 w!("BUTTON"),
                 w!("视频静音"),
                 WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_AUTOCHECKBOX as u32),
-                188,
-                156,
-                130,
-                26,
+                210,
+                194,
+                140,
+                32,
                 Some(hwnd),
                 Some(HMENU(202 as *mut _)),
                 Some(instance),
@@ -583,10 +642,10 @@ unsafe extern "system" fn settings_proc(
                 w!("BUTTON"),
                 w!("应用"),
                 WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_DEFPUSHBUTTON as u32),
-                276,
-                194,
-                82,
-                30,
+                298,
+                268,
+                94,
+                34,
                 Some(hwnd),
                 Some(HMENU(105 as *mut _)),
                 Some(instance),
@@ -597,16 +656,26 @@ unsafe extern "system" fn settings_proc(
                 w!("BUTTON"),
                 w!("取消"),
                 WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_PUSHBUTTON as u32),
-                184,
                 194,
-                82,
-                30,
+                268,
+                94,
+                34,
                 Some(hwnd),
                 Some(HMENU(106 as *mut _)),
                 Some(instance),
                 None,
             );
+            let _ = EnumChildWindows(Some(hwnd), Some(style_settings_child), LPARAM(0));
             LRESULT(0)
+        },
+        WM_CTLCOLORBTN | WM_CTLCOLORSTATIC => unsafe {
+            let hdc = windows::Win32::Graphics::Gdi::HDC(wparam.0 as _);
+            let _ = windows::Win32::Graphics::Gdi::SetBkMode(
+                hdc,
+                windows::Win32::Graphics::Gdi::TRANSPARENT,
+            );
+            let _ = windows::Win32::Graphics::Gdi::SetTextColor(hdc, COLORREF(0x0022_2222));
+            LRESULT(GetSysColorBrush(COLOR_WINDOW).0 as isize)
         },
         WM_COMMAND => {
             let id = wparam.0 & 0xffff;
@@ -627,6 +696,7 @@ unsafe extern "system" fn settings_proc(
                         WPARAM(flags),
                         LPARAM(0),
                     );
+                    let _ = DestroyWindow(hwnd);
                 }
             } else if id == 106 {
                 unsafe {
@@ -639,8 +709,36 @@ unsafe extern "system" fn settings_proc(
             let _ = DestroyWindow(hwnd);
             LRESULT(0)
         },
+        WM_NCDESTROY => unsafe {
+            for handle in [SETTINGS_FONT.replace(0), SETTINGS_HEADING_FONT.replace(0)] {
+                if handle != 0 {
+                    let _ = DeleteObject(HGDIOBJ(handle as _));
+                }
+            }
+            DefWindowProcW(hwnd, message, wparam, lparam)
+        },
         _ => unsafe { DefWindowProcW(hwnd, message, wparam, lparam) },
     }
+}
+
+unsafe extern "system" fn style_settings_child(child: HWND, _: LPARAM) -> BOOL {
+    unsafe {
+        let id = GetDlgCtrlID(child);
+        let font = if id == 110 {
+            SETTINGS_HEADING_FONT.get()
+        } else {
+            SETTINGS_FONT.get()
+        };
+        if font != 0 {
+            let _ = SendMessageW(
+                child,
+                WM_SETFONT,
+                Some(WPARAM(font as usize)),
+                Some(LPARAM(1)),
+            );
+        }
+    }
+    true.into()
 }
 
 fn open_settings_window(owner: HWND, mode: usize, loop_playback: bool, mute: bool) -> Result<HWND> {
@@ -669,8 +767,8 @@ fn open_settings_window(owner: HWND, mode: usize, loop_playback: bool, mute: boo
             WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
-            410,
-            270,
+            440,
+            350,
             Some(owner),
             None,
             Some(instance),
