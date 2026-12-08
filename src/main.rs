@@ -5,11 +5,13 @@ mod crop;
 mod crop_geometry;
 mod desktop;
 mod image_assignment;
+mod launch;
 mod library;
 mod monitors;
 mod picture;
 mod playback_state;
 mod slideshow;
+mod startup;
 mod video;
 mod video_group;
 mod wallpaper;
@@ -30,8 +32,8 @@ use windows::Win32::{
         Dwm::{DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute},
         Gdi::{
             CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, COLOR_BACKGROUND, COLOR_WINDOW, CreateFontW,
-            DEFAULT_CHARSET, DEFAULT_PITCH, DeleteObject, FW_NORMAL, GetSysColor, GetSysColorBrush,
-            HGDIOBJ, OUT_DEFAULT_PRECIS, UpdateWindow,
+            DEFAULT_CHARSET, DEFAULT_PITCH, DeleteObject, GetSysColor, GetSysColorBrush, HGDIOBJ,
+            OUT_DEFAULT_PRECIS, UpdateWindow,
         },
     },
     System::{
@@ -115,6 +117,7 @@ impl Pending {
 }
 
 thread_local! {
+    static FORWARDED: std::cell::RefCell<Vec<launch::Command>> = const { std::cell::RefCell::new(Vec::new()) };
     static PENDING: Cell<Pending> = const { Cell::new(Pending::EMPTY) };
     static LOCKED: Cell<bool> = const { Cell::new(false) };
     static OWNER: Cell<HWND> = const { Cell::new(HWND(std::ptr::null_mut())) };
@@ -132,6 +135,42 @@ fn pending(update: impl FnOnce(&mut Pending)) {
 
 extern "system" fn owner_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match msg {
+        WM_COPYDATA => {
+            if lparam.0 == 0 {
+                return LRESULT(0);
+            }
+            let data = unsafe {
+                &*(lparam.0 as *const windows::Win32::System::DataExchange::COPYDATASTRUCT)
+            };
+            if data.dwData != launch::TAG
+                || data.cbData as usize > launch::MAX_BYTES
+                || data.cbData == 0
+                || data.lpData.is_null()
+            {
+                return LRESULT(0);
+            }
+            let bytes = unsafe {
+                std::slice::from_raw_parts(data.lpData as *const u8, data.cbData as usize)
+            };
+            let Some(command) = launch::decode(bytes) else {
+                return LRESULT(0);
+            };
+            let accepted = FORWARDED.with(|queue| {
+                let mut queue = queue.borrow_mut();
+                if queue.len() >= 32 {
+                    return false;
+                }
+                queue.push(command);
+                true
+            });
+            if accepted {
+                unsafe {
+                    let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
+                }
+                return LRESULT(1);
+            }
+            return LRESULT(0);
+        }
         TRAY_MESSAGE => match lparam.0 as u32 & 0xffff {
             WM_CONTEXTMENU if !TRAY_MENU_BLOCKED.get() => unsafe {
                 let mut point = POINT::default();
@@ -579,10 +618,13 @@ fn apply_picture(path: &Path, mode: &config::ImageDisplayMode) -> Result<()> {
 thread_local! {
     static SETTINGS_OWNER: Cell<HWND> = const { Cell::new(HWND(std::ptr::null_mut())) };
     static SETTINGS_MODE: Cell<usize> = const { Cell::new(0) };
+    static SETTINGS_STARTUP: Cell<bool> = const { Cell::new(false) };
+    static SETTINGS_STARTUP_INFO: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
     static SETTINGS_LOOP: Cell<bool> = const { Cell::new(true) };
     static SETTINGS_MUTE: Cell<bool> = const { Cell::new(true) };
     static SETTINGS_FULLSCREEN: Cell<bool> = const { Cell::new(true) };
     static SETTINGS_LOCK: Cell<bool> = const { Cell::new(true) };
+    static SETTINGS_DPI: Cell<u32> = const { Cell::new(96) };
     static SETTINGS_FONT: Cell<isize> = const { Cell::new(0) };
     static SETTINGS_HEADING_FONT: Cell<isize> = const { Cell::new(0) };
 }
@@ -599,42 +641,7 @@ unsafe extern "system" fn settings_proc(
                 return LRESULT(-1);
             };
             let instance = HINSTANCE(module.0);
-            let dpi = GetDpiForWindow(hwnd).max(96) as i32;
-            let font_height = -((10 * dpi + 36) / 72);
-            let normal_font = CreateFontW(
-                font_height,
-                0,
-                0,
-                0,
-                FW_NORMAL.0 as i32,
-                0,
-                0,
-                0,
-                DEFAULT_CHARSET,
-                OUT_DEFAULT_PRECIS,
-                CLIP_DEFAULT_PRECIS,
-                CLEARTYPE_QUALITY,
-                DEFAULT_PITCH.0 as u32,
-                w!("Microsoft YaHei UI"),
-            );
-            let heading_font = CreateFontW(
-                -((11 * dpi + 36) / 72),
-                0,
-                0,
-                0,
-                600,
-                0,
-                0,
-                0,
-                DEFAULT_CHARSET,
-                OUT_DEFAULT_PRECIS,
-                CLIP_DEFAULT_PRECIS,
-                CLEARTYPE_QUALITY,
-                DEFAULT_PITCH.0 as u32,
-                w!("Microsoft YaHei UI"),
-            );
-            SETTINGS_FONT.set(normal_font.0 as isize);
-            SETTINGS_HEADING_FONT.set(heading_font.0 as isize);
+            settings_fonts(GetDpiForWindow(hwnd).max(96));
             let _ = CreateWindowExW(
                 WINDOW_EX_STYLE::default(),
                 w!("STATIC"),
@@ -775,7 +782,7 @@ unsafe extern "system" fn settings_proc(
                 w!("应用"),
                 WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_DEFPUSHBUTTON as u32),
                 298,
-                334,
+                410,
                 94,
                 34,
                 Some(hwnd),
@@ -789,7 +796,7 @@ unsafe extern "system" fn settings_proc(
                 w!("取消"),
                 WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_PUSHBUTTON as u32),
                 194,
-                334,
+                410,
                 94,
                 34,
                 Some(hwnd),
@@ -848,7 +855,7 @@ unsafe extern "system" fn settings_proc(
                 w!("最近与轮播…"),
                 WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32),
                 24,
-                334,
+                410,
                 150,
                 34,
                 Some(hwnd),
@@ -856,7 +863,71 @@ unsafe extern "system" fn settings_proc(
                 Some(instance),
                 None,
             );
-            let _ = EnumChildWindows(Some(hwnd), Some(style_settings_child), LPARAM(0));
+            if let Ok(button) = CreateWindowExW(
+                WINDOW_EX_STYLE::default(),
+                w!("BUTTON"),
+                w!("登录 Windows 后自动启动"),
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32),
+                32,
+                330,
+                370,
+                28,
+                Some(hwnd),
+                Some(HMENU(211 as *mut _)),
+                Some(instance),
+                None,
+            ) {
+                SendMessageW(
+                    button,
+                    BM_SETCHECK,
+                    Some(WPARAM(usize::from(SETTINGS_STARTUP.get()))),
+                    None,
+                );
+            }
+            SETTINGS_STARTUP_INFO.with(|info| {
+                let text: Vec<u16> = info.borrow().encode_utf16().chain([0]).collect();
+                let _ = CreateWindowExW(
+                    WINDOW_EX_STYLE::default(),
+                    w!("STATIC"),
+                    PCWSTR(text.as_ptr()),
+                    WS_CHILD | WS_VISIBLE,
+                    24,
+                    364,
+                    384,
+                    38,
+                    Some(hwnd),
+                    Some(HMENU(212 as *mut _)),
+                    Some(instance),
+                    None,
+                );
+            });
+            let _ = EnumChildWindows(Some(hwnd), Some(style_settings_child), LPARAM(96));
+            LRESULT(0)
+        },
+        WM_DPICHANGED => unsafe {
+            let old_dpi = SETTINGS_DPI.get();
+            let old_fonts = [SETTINGS_FONT.get(), SETTINGS_HEADING_FONT.get()];
+            settings_fonts(wparam.0 as u16 as u32);
+            let _ = EnumChildWindows(
+                Some(hwnd),
+                Some(style_settings_child),
+                LPARAM(old_dpi as isize),
+            );
+            for font in old_fonts {
+                if font != 0 {
+                    let _ = DeleteObject(HGDIOBJ(font as _));
+                }
+            }
+            let rect = *(lparam.0 as *const RECT);
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                rect.left,
+                rect.top,
+                rect.right - rect.left,
+                rect.bottom - rect.top,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
             LRESULT(0)
         },
         WM_CTLCOLORBTN | WM_CTLCOLORSTATIC => unsafe {
@@ -885,6 +956,8 @@ unsafe extern "system" fn settings_proc(
                 SETTINGS_LOOP.set(!SETTINGS_LOOP.get());
             } else if id == 202 {
                 SETTINGS_MUTE.set(!SETTINGS_MUTE.get());
+            } else if id == 211 {
+                SETTINGS_STARTUP.set(!SETTINGS_STARTUP.get());
             } else if id == 203 {
                 SETTINGS_FULLSCREEN.set(!SETTINGS_FULLSCREEN.get());
             } else if id == 204 {
@@ -894,7 +967,8 @@ unsafe extern "system" fn settings_proc(
                     | (usize::from(SETTINGS_LOOP.get()) << 8)
                     | (usize::from(SETTINGS_MUTE.get()) << 9)
                     | (usize::from(SETTINGS_FULLSCREEN.get()) << 11)
-                    | (usize::from(SETTINGS_LOCK.get()) << 12);
+                    | (usize::from(SETTINGS_LOCK.get()) << 12)
+                    | (usize::from(SETTINGS_STARTUP.get()) << 14);
                 unsafe {
                     let _ = PostMessageW(
                         Some(SETTINGS_OWNER.get()),
@@ -947,8 +1021,30 @@ unsafe extern "system" fn settings_proc(
     }
 }
 
-unsafe extern "system" fn style_settings_child(child: HWND, _: LPARAM) -> BOOL {
+unsafe extern "system" fn style_settings_child(child: HWND, old_dpi: LPARAM) -> BOOL {
     unsafe {
+        let mut bounds = RECT::default();
+        if GetWindowRect(child, &mut bounds).is_ok()
+            && let Ok(parent) = GetParent(child)
+        {
+            let mut point = POINT {
+                x: bounds.left,
+                y: bounds.top,
+            };
+            let _ = windows::Win32::Graphics::Gdi::ScreenToClient(parent, &mut point);
+            let old = (old_dpi.0 as i32).max(1);
+            let dpi = SETTINGS_DPI.get() as i32;
+            let scale = |n: i32| (n * dpi + old / 2) / old;
+            let _ = SetWindowPos(
+                child,
+                None,
+                scale(point.x),
+                scale(point.y),
+                scale(bounds.right - bounds.left),
+                scale(bounds.bottom - bounds.top),
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
         let id = GetDlgCtrlID(child);
         let font = if id == 110 || id == 111 {
             SETTINGS_HEADING_FONT.get()
@@ -967,7 +1063,41 @@ unsafe extern "system" fn style_settings_child(child: HWND, _: LPARAM) -> BOOL {
     true.into()
 }
 
-fn open_settings_window(owner: HWND, mode: usize, video: &config::VideoSettings) -> Result<HWND> {
+fn settings_fonts(dpi: u32) {
+    SETTINGS_DPI.set(dpi.max(96));
+    unsafe {
+        for (heading, points, weight) in [(false, 10, 400), (true, 11, 600)] {
+            let font = CreateFontW(
+                -((points * dpi as i32 + 36) / 72),
+                0,
+                0,
+                0,
+                weight,
+                0,
+                0,
+                0,
+                DEFAULT_CHARSET,
+                OUT_DEFAULT_PRECIS,
+                CLIP_DEFAULT_PRECIS,
+                CLEARTYPE_QUALITY,
+                DEFAULT_PITCH.0 as u32,
+                w!("Microsoft YaHei UI"),
+            );
+            if heading {
+                SETTINGS_HEADING_FONT.set(font.0 as isize)
+            } else {
+                SETTINGS_FONT.set(font.0 as isize)
+            }
+        }
+    }
+}
+
+fn open_settings_window(
+    owner: HWND,
+    mode: usize,
+    video: &config::VideoSettings,
+    startup_enabled: bool,
+) -> Result<HWND> {
     unsafe {
         let module = GetModuleHandleW(PCWSTR::null())?;
         let instance = HINSTANCE(module.0);
@@ -984,6 +1114,12 @@ fn open_settings_window(owner: HWND, mode: usize, video: &config::VideoSettings)
         }
         SETTINGS_OWNER.set(owner);
         SETTINGS_MODE.set(mode);
+        SETTINGS_STARTUP.set(startup_enabled);
+        SETTINGS_STARTUP_INFO.with(|slot| {
+            *slot.borrow_mut() = startup::status()
+                .map(|s| s.text().to_string())
+                .unwrap_or_else(|e| format!("无法检查启动快捷方式：{e}"))
+        });
         SETTINGS_LOOP.set(video.loop_playback);
         SETTINGS_MUTE.set(video.mute);
         SETTINGS_FULLSCREEN.set(video.pause_on_fullscreen);
@@ -996,11 +1132,33 @@ fn open_settings_window(owner: HWND, mode: usize, video: &config::VideoSettings)
             CW_USEDEFAULT,
             CW_USEDEFAULT,
             440,
-            416,
+            490,
             Some(owner),
             None,
             Some(instance),
             None,
+        )?;
+        let dpi = GetDpiForWindow(window).max(96);
+        let mut bounds = RECT {
+            right: (424 * dpi / 96) as i32,
+            bottom: (456 * dpi / 96) as i32,
+            ..Default::default()
+        };
+        windows::Win32::UI::HiDpi::AdjustWindowRectExForDpi(
+            &mut bounds,
+            WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU,
+            false,
+            WS_EX_DLGMODALFRAME,
+            dpi,
+        )?;
+        SetWindowPos(
+            window,
+            None,
+            0,
+            0,
+            bounds.right - bounds.left,
+            bounds.bottom - bounds.top,
+            SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
         )?;
         let _ = ShowWindow(window, SW_SHOW);
         let _ = UpdateWindow(window);
@@ -1612,7 +1770,12 @@ impl App {
             config::ImageDisplayMode::Stretch => 3,
             config::ImageDisplayMode::Crop => 4,
         };
-        match open_settings_window(self.owner, mode, &self.settings.video) {
+        match open_settings_window(
+            self.owner,
+            mode,
+            &self.settings.video,
+            self.settings.startup_enabled,
+        ) {
             Ok(window) => self.settings_window = Some(window),
             Err(error) => show_error(self.owner, "无法打开设置窗口。", &error),
         }
@@ -1664,6 +1827,7 @@ impl App {
     }
 
     fn set_settings(&mut self, flags: usize) {
+        let startup_enabled = flags & (1 << 14) != 0;
         let mut candidate = self.settings.clone();
         candidate.image.mode = match flags & 0xff {
             1 => config::ImageDisplayMode::Fill,
@@ -1680,10 +1844,18 @@ impl App {
             let path = PathBuf::from(&media.path);
             if let Err(error) = self.apply_candidate(path, candidate) {
                 show_error(self.owner, "设置应用失败；保留原设置和壁纸。", &error);
+                return;
             }
         } else {
             self.settings = candidate;
             self.save_settings();
+        }
+        match startup::set_enabled(startup_enabled) {
+            Ok(()) => {
+                self.settings.startup_enabled = startup_enabled;
+                self.save_settings();
+            }
+            Err(error) => show_error(self.owner, "开机启动设置失败，本次会话仍可继续。", &error),
         }
     }
 
@@ -2151,15 +2323,20 @@ impl Drop for ComApartment {
 }
 
 fn run() -> Result<()> {
+    let launch = launch::parse(std::env::args_os().skip(1))?;
     let instance =
         Instance(unsafe { CreateMutexW(None, false, w!("Local\\LightShade.2B2703D7"))? });
     if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
-        if let Ok(owner) = unsafe { FindWindowW(WINDOW_CLASS, PCWSTR::null()) } {
-            unsafe {
-                let _ = PostMessageW(Some(owner), CHOOSE_MESSAGE, WPARAM(0), LPARAM(0));
+        let launch::Launch::Command(command) = &launch else {
+            return Ok(());
+        };
+        for _ in 0..20 {
+            if let Ok(owner) = unsafe { FindWindowW(WINDOW_CLASS, PCWSTR::null()) } {
+                return launch::forward(owner, command);
             }
+            std::thread::sleep(Duration::from_millis(50));
         }
-        return Ok(());
+        return Err(Error::new(E_FAIL, "已有实例正在启动，请稍后重试。"));
     }
     let _instance = instance;
     unsafe {
@@ -2170,23 +2347,12 @@ fn run() -> Result<()> {
     let icon = load_brand_icon()?;
     let controller = Controller::new(icon.0)?;
     let owner = controller.0;
-    let path = match std::env::args_os().nth(1) {
-        Some(arg) => {
-            let path = std::path::absolute(PathBuf::from(arg))?;
-            let supported = path.extension().is_some_and(|ext| {
-                ["jpg", "jpeg", "png", "bmp", "mp4"]
-                    .iter()
-                    .any(|kind| ext.eq_ignore_ascii_case(kind))
-            });
-            if !supported || !path.is_file() {
-                return Err(Error::new(
-                    E_INVALIDARG,
-                    "请选择存在的 JPG、PNG、BMP 或 MP4 文件。",
-                ));
-            }
-            Some(path)
-        }
-        None => None,
+    let interactive_choose = matches!(launch, launch::Launch::Command(launch::Command::Choose));
+    let open_settings = matches!(launch, launch::Launch::Command(launch::Command::Settings));
+    let path = if let launch::Launch::Command(launch::Command::File(path)) = launch {
+        Some(path)
+    } else {
+        None
     };
     let (locations, load_result) = match config::load() {
         Ok((locations, result)) => (Some(locations), result),
@@ -2287,7 +2453,7 @@ fn run() -> Result<()> {
                 if let Err(error) = app.advance_slide() {
                     show_error(owner, "无法恢复轮播。", &error);
                 }
-            } else if first_run {
+            } else if first_run && interactive_choose {
                 app.change();
             } else {
                 if app.settings.current_media.is_some() {
@@ -2301,6 +2467,21 @@ fn run() -> Result<()> {
         }
     }
 
+    if app.settings.startup_enabled
+        && startup::status().is_ok_and(|s| s != startup::Status::Enabled)
+    {
+        show_error(
+            owner,
+            "开机启动需要修复。",
+            &Error::new(
+                E_FAIL,
+                "程序位置或启动快捷方式已改变。打开设置，保留勾选“登录 Windows 后自动启动”，点击应用即可修复。",
+            ),
+        );
+    }
+    if open_settings {
+        app.open_settings();
+    }
     app.sync_slideshow();
     unsafe {
         if SetTimer(Some(owner), SLIDESHOW_TIMER, 1000, None) == 0 {
@@ -2333,6 +2514,14 @@ fn run() -> Result<()> {
                     DispatchMessageW(&message);
                 }
             },
+        }
+        let commands = FORWARDED.with(|queue| std::mem::take(&mut *queue.borrow_mut()));
+        for command in commands {
+            match command {
+                launch::Command::Choose => app.change(),
+                launch::Command::File(path) => app.apply_manual(path),
+                launch::Command::Settings => app.open_settings(),
+            }
         }
         let events = PENDING.replace(Pending::EMPTY);
         let action = if let Some(point) = events.menu_at {
