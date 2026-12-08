@@ -3,7 +3,7 @@
 version = 4
 
 [[package]]
-name = "lite-wallpaper"
+name = "lightshade"
 version = "0.1.0"
 dependencies = [
  "windows",

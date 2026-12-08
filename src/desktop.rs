@@ -12,7 +12,7 @@ use windows::core::{Error, PCWSTR, Result, w};
 
 use crate::picture::Picture;
 
-const CLASS: PCWSTR = w!("LiteWallpaper.VideoHost");
+const CLASS: PCWSTR = w!("LightShade.VideoHost");
 const RAISE_DESKTOP: u32 = 0x052c;
 
 struct DesktopLayer {

@@ -1,7 +1,8 @@
 [package]
-name = "lite-wallpaper"
+name = "lightshade"
 version = "0.1.0"
 edition = "2024"
+description = "轻量级图片与视频桌面壁纸工具"
 publish = false
 
 [dependencies]

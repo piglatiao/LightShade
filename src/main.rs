@@ -41,8 +41,8 @@ use windows::Win32::{
 };
 use windows::core::{Error, HRESULT, PCWSTR, Result, w};
 
-const WINDOW_CLASS: PCWSTR = w!("LiteWallpaper.Control.2B2703D7");
-const APP_NAME: PCWSTR = w!("轻壁纸");
+const WINDOW_CLASS: PCWSTR = w!("LightShade.Control.2B2703D7");
+const APP_NAME: PCWSTR = w!("LightShade");
 const TRAY_MESSAGE: u32 = WM_APP + 1;
 const CHOOSE_MESSAGE: u32 = WM_APP + 2;
 const FOREGROUND_MESSAGE: u32 = WM_APP + 3;
@@ -162,12 +162,13 @@ extern "system" fn window_event(
 struct Controller(HWND);
 
 impl Controller {
-    fn new() -> Result<Self> {
+    fn new(icon: HICON) -> Result<Self> {
         unsafe {
             let instance = GetModuleHandleW(None)?.into();
             let class = WNDCLASSW {
                 lpfnWndProc: Some(owner_proc),
                 hInstance: instance,
+                hIcon: icon,
                 lpszClassName: WINDOW_CLASS,
                 ..Default::default()
             };
@@ -253,18 +254,53 @@ impl Drop for Notifications {
 
 struct Tray(NOTIFYICONDATAW);
 
+struct BrandIcon(HICON);
+
+impl Drop for BrandIcon {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = DestroyIcon(self.0);
+        }
+    }
+}
+
+fn load_brand_icon() -> Result<BrandIcon> {
+    const ICO: &[u8] = include_bytes!("../assets/lightshade.ico");
+    let count = u16::from_le_bytes(ICO[4..6].try_into().unwrap()) as usize;
+    let entries_end = 6 + count * 16;
+    let entry = ICO[6..entries_end]
+        .chunks_exact(16)
+        .find(|entry| entry[0] == 32 && entry[1] == 32)
+        .ok_or_else(|| Error::new(E_FAIL, "LightShade 图标资源无效。"))?;
+    let bytes = u32::from_le_bytes(entry[8..12].try_into().unwrap()) as usize;
+    let offset = u32::from_le_bytes(entry[12..16].try_into().unwrap()) as usize;
+    let icon_data = ICO
+        .get(offset..offset.checked_add(bytes).unwrap_or(usize::MAX))
+        .ok_or_else(|| Error::new(E_FAIL, "LightShade 图标资源无效。"))?;
+    unsafe {
+        Ok(BrandIcon(CreateIconFromResourceEx(
+            icon_data,
+            true,
+            0x0003_0000,
+            32,
+            32,
+            LR_DEFAULTCOLOR,
+        )?))
+    }
+}
+
 impl Tray {
-    fn new(hwnd: HWND) -> Result<Self> {
+    fn new(hwnd: HWND, icon: HICON) -> Result<Self> {
         let mut data = NOTIFYICONDATAW {
             cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
             hWnd: hwnd,
             uID: TRAY_ICON_ID,
             uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP,
             uCallbackMessage: TRAY_MESSAGE,
-            hIcon: unsafe { LoadIconW(None, IDI_APPLICATION)? },
+            hIcon: icon,
             ..Default::default()
         };
-        for (slot, code_unit) in data.szTip.iter_mut().zip("轻壁纸".encode_utf16()) {
+        for (slot, code_unit) in data.szTip.iter_mut().zip("LightShade".encode_utf16()) {
             *slot = code_unit;
         }
         let mut tray = Self(data);
@@ -686,7 +722,7 @@ impl Drop for ComApartment {
 
 fn run() -> Result<()> {
     let instance =
-        Instance(unsafe { CreateMutexW(None, false, w!("Local\\LiteWallpaper.2B2703D7"))? });
+        Instance(unsafe { CreateMutexW(None, false, w!("Local\\LightShade.2B2703D7"))? });
     if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
         if let Ok(owner) = unsafe { FindWindowW(WINDOW_CLASS, PCWSTR::null()) } {
             unsafe {
@@ -701,7 +737,8 @@ fn run() -> Result<()> {
         CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
     }
     let _apartment = ComApartment;
-    let controller = Controller::new()?;
+    let icon = load_brand_icon()?;
+    let controller = Controller::new(icon.0)?;
     let owner = controller.0;
     let path = match std::env::args_os().nth(1) {
         Some(arg) => {
@@ -721,7 +758,7 @@ fn run() -> Result<()> {
         }
         None => None,
     };
-    let mut tray = Tray::new(owner)?;
+    let mut tray = Tray::new(owner, icon.0)?;
     let mut app = App {
         owner,
         video_path: None,
@@ -802,7 +839,7 @@ fn run() -> Result<()> {
 
 fn main() {
     if let Err(error) = run() {
-        show_error(HWND::default(), "轻壁纸运行失败。", &error);
+        show_error(HWND::default(), "LightShade 运行失败。", &error);
         std::process::exit(1);
     }
 }
