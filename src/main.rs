@@ -1,5 +1,6 @@
 #![windows_subsystem = "windows"]
 
+mod config;
 mod desktop;
 mod picture;
 mod video;
@@ -573,6 +574,8 @@ struct PicturePreview {
 
 struct App {
     owner: HWND,
+    settings: config::Settings,
+    locations: Option<config::Paths>,
     video_path: Option<PathBuf>,
     playback: Option<Playback>,
     picture_preview: Option<PicturePreview>,
@@ -615,15 +618,60 @@ impl App {
         }
     }
 
+    fn record_media(&mut self, path: &Path) {
+        let entry = config::MediaEntry {
+            path: path.to_string_lossy().into_owned(),
+            kind: if is_video(path) {
+                config::MediaKind::Video
+            } else {
+                config::MediaKind::Image
+            },
+        };
+        self.settings.current_media = Some(entry.clone());
+        self.settings
+            .recent_media
+            .retain(|item| item.path != entry.path);
+        self.settings.recent_media.insert(0, entry);
+        self.settings.recent_media.truncate(20);
+    }
+
+    fn save_settings(&self) {
+        let Some(locations) = &self.locations else {
+            return;
+        };
+        if let Err(error) = config::save(locations, &self.settings) {
+            let detail = Error::new(E_FAIL, error.to_string());
+            show_error(
+                self.owner,
+                "无法保存 LightShade 配置；本次会话仍可继续。",
+                &detail,
+            );
+        }
+    }
+
     fn apply(&mut self, path: PathBuf) {
+        if !path.is_file() {
+            show_error(
+                self.owner,
+                "壁纸文件不存在；已保留当前壁纸。",
+                &Error::new(E_INVALIDARG, "请选择仍然存在的图片或 MP4 文件。"),
+            );
+            return;
+        }
         if is_video(&path) {
             self.clear_picture_preview();
             self.playback = None;
-            self.video_path = Some(path);
+            self.video_path = Some(path.clone());
             self.paused = false;
             self.notifications
                 .get_or_insert_with(|| Notifications::new(self.owner));
             self.update_or_pause();
+            if !self.paused {
+                self.record_media(&path);
+                self.settings.video.loop_playback = true;
+                self.settings.video.mute = true;
+                self.save_settings();
+            }
         } else {
             self.clear_picture_preview();
             // Paint first so an Explorer call cannot delay the first visible frame.
@@ -647,6 +695,8 @@ impl App {
             self.video_path = None;
             self.notifications = None;
             LOCKED.set(false);
+            self.record_media(&path);
+            self.save_settings();
         }
     }
 
@@ -758,18 +808,79 @@ fn run() -> Result<()> {
         }
         None => None,
     };
+    let (locations, load_result) = match config::load() {
+        Ok((locations, result)) => (Some(locations), result),
+        Err(error) => {
+            let detail = Error::new(E_FAIL, error.to_string());
+            show_error(
+                owner,
+                "无法读取 LightShade 配置；本次会话将使用默认设置。",
+                &detail,
+            );
+            let locations = config::paths().ok();
+            let settings = locations
+                .as_ref()
+                .map_or_else(config::Settings::default, |locations| {
+                    config::defaults_for(&locations.data_dir)
+                });
+            (locations, config::LoadResult::Missing(settings))
+        }
+    };
+    let locations = match locations {
+        Some(locations) => match config::ensure_directories(locations.clone()) {
+            Ok(directories) => Some(directories),
+            Err(error) => {
+                let detail = Error::new(E_FAIL, error.to_string());
+                show_error(
+                    owner,
+                    "无法创建 LightShade 用户数据目录；本次会话将继续，但设置无法保存。",
+                    &detail,
+                );
+                Some(locations)
+            }
+        },
+        None => None,
+    };
     let mut tray = Tray::new(owner, icon.0)?;
     let mut app = App {
         owner,
+        settings: match &load_result {
+            config::LoadResult::Missing(settings)
+            | config::LoadResult::Loaded(settings)
+            | config::LoadResult::Recovered(settings, _) => settings.clone(),
+        },
+        locations,
         video_path: None,
         playback: None,
         picture_preview: None,
         notifications: None,
         paused: false,
     };
+    if let config::LoadResult::Recovered(_, message) = load_result {
+        let detail = Error::new(E_FAIL, message);
+        show_error(owner, "LightShade 配置需要恢复。", &detail);
+    }
     match path {
         Some(path) => app.apply(path),
-        None => app.change(),
+        None => {
+            let restored = app
+                .settings
+                .current_media
+                .as_ref()
+                .map(|media| PathBuf::from(&media.path));
+            if let Some(path) = restored.filter(|path| path.is_file()) {
+                app.apply(path);
+            } else {
+                if app.settings.current_media.is_some() {
+                    let detail = Error::new(
+                        E_INVALIDARG,
+                        "上次使用的壁纸文件已移动或删除，请重新选择壁纸。",
+                    );
+                    show_error(owner, "无法恢复上次壁纸。", &detail);
+                }
+                app.change();
+            }
+        }
     }
 
     let mut message = MSG::default();
@@ -795,6 +906,7 @@ fn run() -> Result<()> {
             Action::Toggle if app.video_path.is_some() => {
                 app.paused = !app.paused;
                 app.update_or_pause();
+                app.save_settings();
             }
             _ => {}
         }
