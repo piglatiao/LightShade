@@ -27,30 +27,13 @@ pub struct Target {
     pub size: (u32, u32),
 }
 pub fn primary_target() -> Result<Target> {
-    unsafe {
-        let monitor = MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY);
-        let mut info = MONITORINFOEXW {
-            monitorInfo: MONITORINFO {
-                cbSize: size_of::<MONITORINFOEXW>() as u32,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        GetMonitorInfoW(monitor, &mut info.monitorInfo).ok()?;
-        let rect = info.monitorInfo.rcMonitor;
-        let length = info
-            .szDevice
-            .iter()
-            .position(|&c| c == 0)
-            .unwrap_or(info.szDevice.len());
-        Ok(Target {
-            id: String::from_utf16_lossy(&info.szDevice[..length]),
-            size: (
-                (rect.right - rect.left) as u32,
-                (rect.bottom - rect.top) as u32,
-            ),
-        })
-    }
+    let list = crate::monitors::enumerate()?;
+    let monitor = crate::monitors::target(&list, None)
+        .ok_or_else(|| Error::new(windows::Win32::Foundation::E_FAIL, "没有可用显示器。"))?;
+    Ok(Target {
+        id: monitor.id.clone(),
+        size: monitor.size(),
+    })
 }
 
 #[derive(Clone)]

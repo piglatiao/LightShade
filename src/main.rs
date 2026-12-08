@@ -5,6 +5,7 @@ mod crop;
 mod crop_geometry;
 mod desktop;
 mod library;
+mod monitors;
 mod picture;
 mod playback_state;
 mod slideshow;
@@ -2084,6 +2085,11 @@ fn run() -> Result<()> {
         if events.shell_changed {
             let _ = tray.add();
             app.playback = None;
+        }
+        if events.display_changed
+            && let Some(window) = &mut app.library_window
+        {
+            window.refresh_monitors();
         }
         if events.shell_changed || events.display_changed {
             app.clear_picture_preview();

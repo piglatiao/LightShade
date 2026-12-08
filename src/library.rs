@@ -46,6 +46,7 @@ struct State {
     font: HFONT,
     dpi: u32,
     availability: Vec<bool>,
+    monitors: Vec<crate::monitors::Monitor>,
 }
 impl Drop for State {
     fn drop(&mut self) {
@@ -94,6 +95,7 @@ impl Window {
                 font: font(dpi),
                 dpi,
                 availability: Vec::new(),
+                monitors: crate::monitors::enumerate()?,
             });
             let mut window = Self { hwnd, state };
             SetWindowLongPtrW(
@@ -137,6 +139,7 @@ impl Window {
                 Some(WPARAM(usize::from(settings.slideshow.random_order))),
                 None,
             );
+            window.refresh_monitors();
             window.refresh(settings, false);
             window.resize_for_dpi(dpi)?;
             window.show();
@@ -150,6 +153,25 @@ impl Window {
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_SHOW);
             let _ = SetForegroundWindow(self.hwnd);
+        }
+    }
+    pub fn refresh_monitors(&mut self) {
+        if let Ok(monitors) = crate::monitors::enumerate() {
+            self.state.monitors = monitors;
+        }
+        unsafe {
+            if let Ok(list) = GetDlgItem(Some(self.hwnd), 414) {
+                SendMessageW(list, LB_RESETCONTENT, None, None);
+                for monitor in &self.state.monitors {
+                    let label = wide(&monitor.label());
+                    SendMessageW(
+                        list,
+                        LB_ADDSTRING,
+                        None,
+                        Some(LPARAM(label.as_ptr() as isize)),
+                    );
+                }
+            }
         }
     }
     pub fn take_actions(&mut self) -> Vec<Action> {
@@ -211,7 +233,7 @@ impl Window {
     fn resize_for_dpi(&self, dpi: u32) -> Result<()> {
         let mut rect = RECT {
             right: (912 * dpi / 96) as i32,
-            bottom: (540 * dpi / 96) as i32,
+            bottom: (690 * dpi / 96) as i32,
             ..Default::default()
         };
         unsafe {
@@ -322,6 +344,20 @@ fn controls() -> Vec<(
             "可按 Ctrl / Shift 多选；移除和清空只修改列表，不删除原文件。",
             WINDOW_STYLE::default(),
             (24, 500, 864, 24),
+        ),
+        (
+            415,
+            w!("STATIC"),
+            "已连接的显示器",
+            WINDOW_STYLE::default(),
+            (24, 546, 864, 26),
+        ),
+        (
+            414,
+            w!("LISTBOX"),
+            "",
+            WS_VSCROLL | WINDOW_STYLE(LBS_NOINTEGRALHEIGHT as u32),
+            (24, 580, 864, 86),
         ),
     ]
 }
