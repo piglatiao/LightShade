@@ -131,6 +131,8 @@ pub struct SlideshowSettings {
     pub running: bool,
     #[serde(default)]
     pub current_index: usize,
+    #[serde(default)]
+    pub last_path: Option<String>,
 }
 
 impl Default for SlideshowSettings {
@@ -141,6 +143,7 @@ impl Default for SlideshowSettings {
             random_order: false,
             running: false,
             current_index: 0,
+            last_path: None,
         }
     }
 }
@@ -191,6 +194,15 @@ impl Default for Settings {
 
 fn default_true() -> bool {
     true
+}
+
+pub fn remember_media(settings: &mut Settings, entry: MediaEntry) {
+    settings.current_media = Some(entry.clone());
+    settings
+        .recent_media
+        .retain(|old| !old.path.eq_ignore_ascii_case(&entry.path));
+    settings.recent_media.insert(0, entry);
+    settings.recent_media.truncate(20);
 }
 
 fn default_slideshow_interval() -> u64 {
@@ -446,5 +458,45 @@ mod tests {
         let (_, loaded) = load_from(paths).unwrap();
         assert!(matches!(loaded, LoadResult::Loaded(_)));
         let _ = fs::remove_dir_all(files[0].parent().unwrap());
+    }
+}
+
+#[cfg(test)]
+mod recent_tests {
+    use super::*;
+    #[test]
+    fn remembering_media_deduplicates_case_and_keeps_twenty_newest() {
+        let mut settings = Settings::default();
+        for i in 0..25 {
+            remember_media(
+                &mut settings,
+                MediaEntry {
+                    path: format!("C:/图片/{i}.jpg"),
+                    kind: MediaKind::Image,
+                },
+            );
+        }
+        assert_eq!(settings.recent_media.len(), 20);
+        assert!(
+            settings
+                .recent_media
+                .last()
+                .unwrap()
+                .path
+                .ends_with("5.jpg")
+        );
+        remember_media(
+            &mut settings,
+            MediaEntry {
+                path: "c:/图片/15.JPG".into(),
+                kind: MediaKind::Image,
+            },
+        );
+        assert_eq!(settings.recent_media.len(), 20);
+        assert_eq!(settings.recent_media[0].path, "c:/图片/15.JPG");
+        assert_eq!(
+            settings.current_media.as_ref(),
+            settings.recent_media.first()
+        );
     }
 }

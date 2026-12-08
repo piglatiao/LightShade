@@ -4,8 +4,10 @@ mod config;
 mod crop;
 mod crop_geometry;
 mod desktop;
+mod library;
 mod picture;
 mod playback_state;
+mod slideshow;
 mod video;
 mod wallpaper;
 
@@ -61,6 +63,8 @@ const CHOOSE_MESSAGE: u32 = WM_APP + 2;
 const FOREGROUND_MESSAGE: u32 = WM_APP + 3;
 const SETTINGS_MODE_MESSAGE: u32 = WM_APP + 4;
 const CROP_COMPLETE_MESSAGE: u32 = WM_APP + 5;
+const LIBRARY_MESSAGE: u32 = WM_APP + 6;
+const SLIDESHOW_TIMER: usize = 3;
 const TRAY_KEY_SELECT: u32 = NIN_SELECT | 1;
 const TRAY_ICON_ID: u32 = 1;
 const PICTURE_TIMER: usize = 1;
@@ -78,6 +82,8 @@ struct Pending {
     display_changed: bool,
     picture_timer: bool,
     video_timer: bool,
+    slideshow_timer: bool,
+    library_action: bool,
     playback_ended: Option<usize>,
     playback_error: Option<(WPARAM, HRESULT)>,
     playback_ready: Option<WPARAM>,
@@ -94,6 +100,8 @@ impl Pending {
         display_changed: false,
         picture_timer: false,
         video_timer: false,
+        slideshow_timer: false,
+        library_action: false,
         playback_ended: None,
         playback_error: None,
         playback_ready: None,
@@ -136,6 +144,8 @@ extern "system" fn owner_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPAR
         CHOOSE_MESSAGE => pending(|events| events.choose = true),
         FOREGROUND_MESSAGE => pending(|events| events.refresh = true),
         SETTINGS_MODE_MESSAGE => pending(|events| events.image_mode = Some(wparam.0)),
+        LIBRARY_MESSAGE => pending(|events| events.library_action = true),
+        WM_TIMER if wparam.0 == SLIDESHOW_TIMER => pending(|events| events.slideshow_timer = true),
         CROP_COMPLETE_MESSAGE => {
             pending(|events| events.crop_complete = Some((wparam.0, HWND(lparam.0 as _))))
         }
@@ -369,11 +379,14 @@ impl Tray {
         paused: Option<bool>,
         state: playback_state::State,
         fallback: POINT,
+        settings: &config::Settings,
     ) -> Result<Action> {
         const CHOOSE: usize = 1;
         const TOGGLE: usize = 2;
         const SETTINGS: usize = 3;
         const EXIT: usize = 4;
+        const LIBRARY: usize = 5;
+        const NEXT: usize = 6;
         struct Menu(HMENU);
         impl Drop for Menu {
             fn drop(&mut self) {
@@ -385,6 +398,43 @@ impl Tray {
         unsafe {
             let menu = Menu(CreatePopupMenu()?);
             AppendMenuW(menu.0, MF_STRING, CHOOSE, w!("更换壁纸…"))?;
+            let recent = CreatePopupMenu()?;
+            for (index, item) in settings.recent_media.iter().take(20).enumerate() {
+                let available = Path::new(&item.path).is_file();
+                let text: Vec<u16> = format!(
+                    "{}{}",
+                    if available { "" } else { "[不可用] " },
+                    item.path.replace('&', "&&")
+                )
+                .encode_utf16()
+                .chain([0])
+                .collect();
+                AppendMenuW(
+                    recent,
+                    if available {
+                        MF_STRING
+                    } else {
+                        MF_STRING | MF_GRAYED
+                    },
+                    1000 + index,
+                    PCWSTR(text.as_ptr()),
+                )?;
+            }
+            if settings.recent_media.is_empty() {
+                AppendMenuW(recent, MF_STRING | MF_GRAYED, 0, w!("暂无记录"))?;
+            }
+            AppendMenuW(menu.0, MF_POPUP, recent.0 as usize, w!("最近使用"))?;
+            AppendMenuW(
+                menu.0,
+                if settings.slideshow.paths.is_empty() {
+                    MF_STRING | MF_GRAYED
+                } else {
+                    MF_STRING
+                },
+                NEXT,
+                w!("下一张图片"),
+            )?;
+            AppendMenuW(menu.0, MF_STRING, LIBRARY, w!("最近使用与轮播…"))?;
             let status: Vec<u16> = state.text().encode_utf16().chain([0]).collect();
             AppendMenuW(menu.0, MF_STRING | MF_GRAYED, 0, PCWSTR(status.as_ptr()))?;
             let toggle_text = if state == playback_state::State::Ended {
@@ -443,6 +493,9 @@ impl Tray {
                 TOGGLE => Action::Toggle,
                 SETTINGS => Action::Settings,
                 EXIT => Action::Exit,
+                LIBRARY => Action::Library,
+                NEXT => Action::Next,
+                id if (1000..1020).contains(&id) => Action::Recent(id - 1000),
                 _ => Action::None,
             })
         }
@@ -462,6 +515,9 @@ enum Action {
     Choose,
     Toggle,
     Settings,
+    Library,
+    Next,
+    Recent(usize),
     Exit,
 }
 
@@ -771,6 +827,20 @@ unsafe extern "system" fn settings_proc(
                     None,
                 );
             }
+            let _ = CreateWindowExW(
+                WINDOW_EX_STYLE::default(),
+                w!("BUTTON"),
+                w!("最近与轮播…"),
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32),
+                24,
+                334,
+                150,
+                34,
+                Some(hwnd),
+                Some(HMENU(109 as *mut _)),
+                Some(instance),
+                None,
+            );
             let _ = EnumChildWindows(Some(hwnd), Some(style_settings_child), LPARAM(0));
             LRESULT(0)
         },
@@ -821,6 +891,16 @@ unsafe extern "system" fn settings_proc(
                 }
             } else if id == 106 {
                 unsafe {
+                    let _ = DestroyWindow(hwnd);
+                }
+            } else if id == 109 {
+                unsafe {
+                    let _ = PostMessageW(
+                        Some(SETTINGS_OWNER.get()),
+                        SETTINGS_MODE_MESSAGE,
+                        WPARAM(1 << 13),
+                        LPARAM(0),
+                    );
                     let _ = DestroyWindow(hwnd);
                 }
             } else if id == 107 {
@@ -1052,6 +1132,9 @@ struct App {
     locations: Option<config::Paths>,
     settings_window: Option<HWND>,
     crop_window: Option<crop::CropWindow>,
+    library_window: Option<library::Window>,
+    slide_clock: slideshow::Clock,
+    random_seed: u64,
     video_path: Option<PathBuf>,
     playback: Option<Playback>,
     pending_video: Option<PendingVideo>,
@@ -1199,7 +1282,8 @@ impl App {
                 }
                 self.playback_fault = false;
                 self.video_path = Some(candidate.path.clone());
-                self.settings = candidate.settings;
+                // List edits made while this video was loading must survive the handoff.
+                self.settings.video = candidate.settings.video;
                 self.record_media(&candidate.path);
                 self.save_settings();
             }
@@ -1264,12 +1348,198 @@ impl App {
                 config::MediaKind::Image
             },
         };
-        self.settings.current_media = Some(entry.clone());
-        self.settings
-            .recent_media
-            .retain(|item| item.path != entry.path);
-        self.settings.recent_media.insert(0, entry);
-        self.settings.recent_media.truncate(20);
+        config::remember_media(&mut self.settings, entry);
+    }
+
+    fn open_library(&mut self) {
+        if let Some(window) = &self.library_window {
+            window.show();
+            return;
+        }
+        match library::Window::open(self.owner, &self.settings) {
+            Ok(window) => self.library_window = Some(window),
+            Err(error) => show_error(self.owner, "无法打开最近使用与轮播。", &error),
+        }
+    }
+
+    fn library_actions(&mut self) {
+        let actions = self
+            .library_window
+            .as_mut()
+            .map_or_else(Vec::new, |window| window.take_actions());
+        for action in actions {
+            use library::Action;
+            match action {
+                Action::Close => {
+                    self.library_window = None;
+                    break;
+                }
+                Action::Use(path) => self.apply_manual(PathBuf::from(path)),
+                Action::RemoveRecent(paths) => {
+                    self.settings
+                        .recent_media
+                        .retain(|item| !paths.contains(&item.path));
+                    self.save_settings();
+                }
+                Action::ClearRecent => {
+                    self.settings.recent_media.clear();
+                    self.save_settings();
+                }
+                Action::AddFiles => {
+                    let owner = self
+                        .library_window
+                        .as_ref()
+                        .map_or(self.owner, |window| window.hwnd());
+                    match choose_images(owner) {
+                        Ok(paths) => {
+                            slideshow::add_paths(&mut self.settings.slideshow, paths);
+                            self.save_settings();
+                        }
+                        Err(error) => show_error(owner, "无法添加轮播图片。", &error),
+                    }
+                }
+                Action::AddRecent(paths) => {
+                    slideshow::add_paths(&mut self.settings.slideshow, paths);
+                    self.save_settings();
+                }
+                Action::RemoveSlides(paths) => {
+                    self.settings
+                        .slideshow
+                        .paths
+                        .retain(|item| !paths.contains(item));
+                    if self.settings.slideshow.paths.is_empty() {
+                        self.settings.slideshow.running = false;
+                    }
+                    if self
+                        .settings
+                        .slideshow
+                        .last_path
+                        .as_ref()
+                        .is_some_and(|path| paths.contains(path))
+                    {
+                        self.settings.slideshow.last_path = None;
+                    }
+                    self.settings.slideshow.current_index = self
+                        .settings
+                        .current_media
+                        .as_ref()
+                        .and_then(|media| {
+                            self.settings
+                                .slideshow
+                                .paths
+                                .iter()
+                                .position(|path| path == &media.path)
+                        })
+                        .unwrap_or(0);
+                    self.slide_clock.reset(Instant::now());
+                    self.save_settings();
+                }
+                Action::Configure {
+                    interval,
+                    random,
+                    start,
+                } => {
+                    let Some(seconds) = interval.parse::<u64>().ok().filter(|n| {
+                        (slideshow::MIN_INTERVAL..=slideshow::MAX_INTERVAL).contains(n)
+                    }) else {
+                        show_error(
+                            self.owner,
+                            "轮播间隔无效。",
+                            &Error::new(E_INVALIDARG, "请输入 5 到 86400 之间的整数秒数。"),
+                        );
+                        continue;
+                    };
+                    let interval_changed = self.settings.slideshow.interval_seconds != seconds;
+                    self.settings.slideshow.interval_seconds = seconds;
+                    self.settings.slideshow.random_order = random;
+                    if interval_changed {
+                        self.slide_clock.reset(Instant::now());
+                    }
+                    if start {
+                        self.settings.slideshow.running = true;
+                        let current_in_list =
+                            self.settings.current_media.as_ref().is_some_and(|media| {
+                                media.kind == config::MediaKind::Image
+                                    && Path::new(&media.path).is_file()
+                                    && self.settings.slideshow.paths.contains(&media.path)
+                            });
+                        if !current_in_list
+                            || self.video_path.is_some()
+                            || self.pending_video.is_some()
+                        {
+                            if let Err(error) = self.advance_slide() {
+                                show_error(self.owner, "无法开始轮播。", &error);
+                            }
+                        }
+                    }
+                    self.save_settings();
+                }
+                Action::Pause => {
+                    self.settings.slideshow.running = false;
+                    self.save_settings();
+                }
+                Action::Next => {
+                    if let Err(error) = self.advance_slide() {
+                        show_error(self.owner, "无法切换轮播图片。", &error);
+                    }
+                }
+            }
+        }
+    }
+
+    fn advance_slide(&mut self) -> Result<()> {
+        let current = self
+            .settings
+            .current_media
+            .as_ref()
+            .map(|item| item.path.as_str())
+            .filter(|path| self.settings.slideshow.paths.iter().any(|p| p == path))
+            .or(self.settings.slideshow.last_path.as_deref());
+        let order = slideshow::candidates(&self.settings.slideshow, current, &mut self.random_seed);
+        let mut last_error = None;
+        for index in order {
+            let path = PathBuf::from(&self.settings.slideshow.paths[index]);
+            if !slideshow::is_image(&path) || !path.is_file() {
+                continue;
+            }
+            let mut candidate = self.settings.clone();
+            candidate.slideshow.current_index = index;
+            candidate.slideshow.last_path = Some(candidate.slideshow.paths[index].clone());
+            if candidate.image.mode == config::ImageDisplayMode::Crop {
+                candidate.image = config::ImageSettings {
+                    mode: config::ImageDisplayMode::Fill,
+                    ..Default::default()
+                };
+            }
+            match self.apply_candidate(path, candidate) {
+                Ok(()) => {
+                    self.slide_clock.reset(Instant::now());
+                    return Ok(());
+                }
+                Err(error) => last_error = Some(error),
+            }
+        }
+        self.settings.slideshow.running = false;
+        self.save_settings();
+        Err(last_error.unwrap_or_else(|| {
+            Error::new(E_FAIL, "轮播清单中没有可用图片，请添加图片或修复失效路径。")
+        }))
+    }
+
+    fn sync_slideshow(&mut self) {
+        let enabled = self.settings.slideshow.running
+            && !self.settings.slideshow.paths.is_empty()
+            && self.video_path.is_none()
+            && self.pending_video.is_none();
+        self.slide_clock.sync(
+            enabled,
+            self.settings.slideshow.interval_seconds,
+            Instant::now(),
+        );
+    }
+
+    fn apply_manual(&mut self, path: PathBuf) {
+        self.apply_with_origin(path, true);
     }
 
     fn open_settings(&mut self) {
@@ -1425,7 +1695,14 @@ impl App {
     }
 
     fn apply(&mut self, path: PathBuf) {
+        self.apply_with_origin(path, false);
+    }
+
+    fn apply_with_origin(&mut self, path: PathBuf, manual: bool) {
         let mut candidate = self.settings.clone();
+        if manual && !is_video(&path) {
+            candidate.slideshow.running = false;
+        }
         let same_image = candidate
             .current_media
             .as_ref()
@@ -1540,7 +1817,7 @@ impl App {
         let selection = choose_file(self.owner);
         TRAY_MENU_BLOCKED.set(false);
         match selection {
-            Ok(Some(path)) => self.apply(path),
+            Ok(Some(path)) => self.apply_manual(path),
             Ok(None) => {}
             Err(error) => show_error(self.owner, "无法打开文件选择器。", &error),
         }
@@ -1676,6 +1953,11 @@ fn run() -> Result<()> {
         locations,
         settings_window: None,
         crop_window: None,
+        library_window: None,
+        slide_clock: slideshow::Clock::default(),
+        random_seed: std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(1, |d| d.as_nanos() as u64),
         video_path: None,
         playback: None,
         pending_video: None,
@@ -1684,12 +1966,16 @@ fn run() -> Result<()> {
         notifications: None,
         paused: false,
     };
+    let first_run = matches!(load_result, config::LoadResult::Missing(_));
+    if first_run {
+        app.save_settings();
+    }
     if let config::LoadResult::Recovered(_, message) = load_result {
         let detail = Error::new(E_FAIL, message);
         show_error(owner, "LightShade 配置需要恢复。", &detail);
     }
     match path {
-        Some(path) => app.apply(path),
+        Some(path) => app.apply_manual(path),
         None => {
             let restored = app
                 .settings
@@ -1698,6 +1984,12 @@ fn run() -> Result<()> {
                 .map(|media| PathBuf::from(&media.path));
             if let Some(path) = restored.filter(|path| path.is_file()) {
                 app.apply(path);
+            } else if app.settings.slideshow.running {
+                if let Err(error) = app.advance_slide() {
+                    show_error(owner, "无法恢复轮播。", &error);
+                }
+            } else if first_run {
+                app.change();
             } else {
                 if app.settings.current_media.is_some() {
                     let detail = Error::new(
@@ -1706,11 +1998,16 @@ fn run() -> Result<()> {
                     );
                     show_error(owner, "无法恢复上次壁纸。", &detail);
                 }
-                app.change();
             }
         }
     }
 
+    app.sync_slideshow();
+    unsafe {
+        if SetTimer(Some(owner), SLIDESHOW_TIMER, 1000, None) == 0 {
+            return Err(Error::from_thread());
+        }
+    }
     let mut message = MSG::default();
     loop {
         match unsafe { GetMessageW(&mut message, None, 0, 0) }.0 {
@@ -1726,7 +2023,13 @@ fn run() -> Result<()> {
                         .crop_window
                         .as_ref()
                         .is_some_and(|window| IsDialogMessageW(window.hwnd(), &message).as_bool());
-                if !settings_handled && !crop_handled {
+                let library_handled = !settings_handled
+                    && !crop_handled
+                    && app
+                        .library_window
+                        .as_ref()
+                        .is_some_and(|window| IsDialogMessageW(window.hwnd(), &message).as_bool());
+                if !settings_handled && !crop_handled && !library_handled {
                     let _ = TranslateMessage(&message);
                     DispatchMessageW(&message);
                 }
@@ -1738,6 +2041,7 @@ fn run() -> Result<()> {
                 app.video_path.as_ref().map(|_| app.paused),
                 app.playback_state(),
                 point,
+                &app.settings,
             )?
         } else if events.choose {
             Action::Choose
@@ -1748,11 +2052,27 @@ fn run() -> Result<()> {
             Action::Exit => return Ok(()),
             Action::Choose => app.change(),
             Action::Settings => app.open_settings(),
+            Action::Library => app.open_library(),
+            Action::Next => {
+                if let Err(error) = app.advance_slide() {
+                    show_error(app.owner, "无法切换轮播图片。", &error);
+                }
+            }
+            Action::Recent(index) => {
+                if let Some(item) = app.settings.recent_media.get(index) {
+                    app.apply_manual(PathBuf::from(&item.path));
+                }
+            }
             Action::Toggle if app.video_path.is_some() => app.toggle_video(),
             _ => {}
         }
+        if events.library_action {
+            app.library_actions();
+        }
         if let Some(flags) = events.image_mode {
-            if flags & (1 << 10) != 0 {
+            if flags & (1 << 13) != 0 {
+                app.open_library();
+            } else if flags & (1 << 10) != 0 {
                 app.begin_crop();
             } else {
                 app.set_settings(flags);
@@ -1818,6 +2138,19 @@ fn run() -> Result<()> {
         {
             app.update_or_pause();
         }
+        app.sync_slideshow();
+        if events.slideshow_timer && app.slide_clock.due(Instant::now()) {
+            if let Err(error) = app.advance_slide() {
+                show_error(app.owner, "轮播已暂停。", &error);
+            }
+            app.sync_slideshow();
+        }
+        if let Some(window) = &mut app.library_window {
+            window.refresh(
+                &app.settings,
+                app.video_path.is_some() || app.pending_video.is_some(),
+            );
+        }
         let state = app.playback_state();
         tray.set_state(state);
         if let Some(window) = app.settings_window {
@@ -1835,5 +2168,40 @@ fn main() {
     if let Err(error) = run() {
         show_error(HWND::default(), "LightShade 运行失败。", &error);
         std::process::exit(1);
+    }
+}
+
+fn choose_images(owner: HWND) -> Result<Vec<String>> {
+    unsafe {
+        let dialog: IFileOpenDialog =
+            CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
+        dialog.SetTitle(w!("选择轮播图片（可多选）"))?;
+        dialog.SetOptions(
+            dialog.GetOptions()?
+                | FOS_ALLOWMULTISELECT
+                | FOS_FORCEFILESYSTEM
+                | FOS_FILEMUSTEXIST
+                | FOS_PATHMUSTEXIST,
+        )?;
+        dialog.SetFileTypes(&[COMDLG_FILTERSPEC {
+            pszName: w!("图片"),
+            pszSpec: w!("*.jpg;*.jpeg;*.png;*.bmp"),
+        }])?;
+        match dialog.Show(Some(owner)) {
+            Err(error) if error.code() == HRESULT::from_win32(ERROR_CANCELLED.0) => {
+                return Ok(Vec::new());
+            }
+            result => result?,
+        }
+        let items = dialog.GetResults()?;
+        let mut paths = Vec::new();
+        for index in 0..items.GetCount()? {
+            let item = items.GetItemAt(index)?;
+            let path = item.GetDisplayName(SIGDN_FILESYSPATH)?;
+            let text = String::from_utf16_lossy(path.as_wide());
+            CoTaskMemFree(Some(path.0.cast()));
+            paths.push(text);
+        }
+        Ok(paths)
     }
 }
