@@ -61,6 +61,8 @@ pub struct ImageSettings {
     pub crop_source_id: Option<String>,
     #[serde(default)]
     pub crop_monitor_id: Option<String>,
+    #[serde(default = "default_true")]
+    pub crop_lock_to_monitor: bool,
 }
 
 impl Default for ImageSettings {
@@ -70,6 +72,7 @@ impl Default for ImageSettings {
             crop: None,
             crop_source_id: None,
             crop_monitor_id: None,
+            crop_lock_to_monitor: true,
         }
     }
 }
