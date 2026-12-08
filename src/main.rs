@@ -1,5 +1,6 @@
 #![windows_subsystem = "windows"]
 
+mod cache;
 mod config;
 mod crop;
 mod crop_geometry;
@@ -782,7 +783,7 @@ unsafe extern "system" fn settings_proc(
                 w!("应用"),
                 WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_DEFPUSHBUTTON as u32),
                 298,
-                410,
+                468,
                 94,
                 34,
                 Some(hwnd),
@@ -796,7 +797,7 @@ unsafe extern "system" fn settings_proc(
                 w!("取消"),
                 WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_PUSHBUTTON as u32),
                 194,
-                410,
+                468,
                 94,
                 34,
                 Some(hwnd),
@@ -855,7 +856,7 @@ unsafe extern "system" fn settings_proc(
                 w!("最近与轮播…"),
                 WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32),
                 24,
-                410,
+                468,
                 150,
                 34,
                 Some(hwnd),
@@ -901,6 +902,25 @@ unsafe extern "system" fn settings_proc(
                     None,
                 );
             });
+            for (id, label, x) in [
+                (213, w!("清理未使用缓存"), 24),
+                (214, w!("重置应用设置…"), 220),
+            ] {
+                let _ = CreateWindowExW(
+                    WINDOW_EX_STYLE::default(),
+                    w!("BUTTON"),
+                    label,
+                    WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32),
+                    x,
+                    414,
+                    180,
+                    34,
+                    Some(hwnd),
+                    Some(HMENU(id as *mut _)),
+                    Some(instance),
+                    None,
+                );
+            }
             let _ = EnumChildWindows(Some(hwnd), Some(style_settings_child), LPARAM(96));
             LRESULT(0)
         },
@@ -956,6 +976,15 @@ unsafe extern "system" fn settings_proc(
                 SETTINGS_LOOP.set(!SETTINGS_LOOP.get());
             } else if id == 202 {
                 SETTINGS_MUTE.set(!SETTINGS_MUTE.get());
+            } else if id == 213 || id == 214 {
+                unsafe {
+                    let _ = PostMessageW(
+                        Some(SETTINGS_OWNER.get()),
+                        SETTINGS_MODE_MESSAGE,
+                        WPARAM(if id == 213 { 1 << 15 } else { 1 << 16 }),
+                        LPARAM(0),
+                    );
+                }
             } else if id == 211 {
                 SETTINGS_STARTUP.set(!SETTINGS_STARTUP.get());
             } else if id == 203 {
@@ -1141,7 +1170,7 @@ fn open_settings_window(
         let dpi = GetDpiForWindow(window).max(96);
         let mut bounds = RECT {
             right: (424 * dpi / 96) as i32,
-            bottom: (456 * dpi / 96) as i32,
+            bottom: (520 * dpi / 96) as i32,
             ..Default::default()
         };
         windows::Win32::UI::HiDpi::AdjustWindowRectExForDpi(
@@ -1210,6 +1239,18 @@ fn load_picture_preview(path: &Path) -> Option<Picture> {
         )
     };
     Picture::load(path, size, position, background).ok()
+}
+
+fn show_notice(owner: HWND, message: &str) {
+    let wide: Vec<u16> = message.encode_utf16().chain([0]).collect();
+    unsafe {
+        MessageBoxW(
+            Some(owner),
+            PCWSTR(wide.as_ptr()),
+            APP_NAME,
+            MB_OK | MB_ICONINFORMATION,
+        );
+    }
 }
 
 fn show_error(owner: HWND, message: &str, error: &Error) {
@@ -2119,6 +2160,104 @@ impl App {
         Ok(warnings)
     }
 
+    fn clean_cache(&mut self) {
+        let result = (|| {
+            let locations = self
+                .locations
+                .as_ref()
+                .ok_or_else(|| Error::new(E_FAIL, "用户数据目录不可用。"))?;
+            let mut protected = cache::protected_sources(&self.settings);
+            protected.extend(wallpaper::current_paths()?);
+            let report = cache::clean(&locations.cache_dir, &protected)
+                .map_err(|e| Error::new(E_FAIL, e.to_string()))?;
+            Ok::<_, Error>(report)
+        })();
+        match result {
+            Ok(report) => {
+                let message = format!(
+                    "已清理 {} 个未使用缓存。保留 {} 个正在使用、无法确认归属或已修改的文件。{}",
+                    report.removed,
+                    report.retained,
+                    if report.failures.is_empty() {
+                        String::new()
+                    } else {
+                        format!("\n\n部分文件无法清理：\n{}", report.failures.join("\n"))
+                    }
+                );
+                show_notice(self.settings_window.unwrap_or(self.owner), &message);
+            }
+            Err(error) => show_error(
+                self.settings_window.unwrap_or(self.owner),
+                "无法清理缓存。",
+                &error,
+            ),
+        }
+    }
+
+    fn reset_settings(&mut self) {
+        let owner = self.settings_window.unwrap_or(self.owner);
+        let confirmed = unsafe {
+            MessageBoxW(
+                Some(owner),
+                w!(
+                    "恢复默认设置并清空应用中的最近记录、轮播和显示器分配？\n\n视频和轮播会停止，开机启动将关闭。当前系统图片壁纸和原始图片/视频文件会保留。"
+                ),
+                APP_NAME,
+                MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2,
+            ) == IDYES
+        };
+        if !confirmed {
+            return;
+        }
+        let reset = (|| {
+            let locations = self
+                .locations
+                .as_ref()
+                .ok_or_else(|| Error::new(E_FAIL, "用户数据目录不可用。"))?;
+            let previous = startup::status()?;
+            startup::set_enabled(false)?;
+            match config::reset(locations) {
+                Ok(settings) => Ok(settings),
+                Err(error) => {
+                    if previous == startup::Status::Enabled {
+                        let _ = startup::set_enabled(true);
+                    }
+                    Err(Error::new(E_FAIL, error.to_string()))
+                }
+            }
+        })();
+        match reset {
+            Ok(settings) => {
+                self.clear_picture_preview();
+                self.crop_window = None;
+                self.library_window = None;
+                self.pending_video = None;
+                self.playback = None;
+                self.video_path = None;
+                self.notifications = None;
+                self.playback_fault = false;
+                self.needs_video_rebuild = false;
+                self.paused = false;
+                self.slide_clock = slideshow::Clock::default();
+                self.settings = settings;
+                unsafe {
+                    let _ = KillTimer(Some(self.owner), VIDEO_TIMER);
+                }
+                if let Some(window) = self.settings_window.take() {
+                    unsafe {
+                        let _ = DestroyWindow(window);
+                    }
+                }
+                self.open_settings();
+                show_notice(
+                    self.settings_window.unwrap_or(self.owner),
+                    "已恢复默认设置。原始文件和当前系统图片壁纸已保留。",
+                );
+            }
+            Err(error) => show_error(owner, "重置设置失败；保留原设置。", &error),
+        }
+    }
+
     fn save_settings(&self) {
         let Some(locations) = &self.locations else {
             return;
@@ -2369,7 +2508,7 @@ fn run() -> Result<()> {
                 .map_or_else(config::Settings::default, |locations| {
                     config::defaults_for(&locations.data_dir)
                 });
-            (locations, config::LoadResult::Missing(settings))
+            (None, config::LoadResult::Loaded(settings))
         }
     };
     let locations = match locations {
@@ -2558,7 +2697,11 @@ fn run() -> Result<()> {
             app.library_actions();
         }
         if let Some(flags) = events.image_mode {
-            if flags & (1 << 13) != 0 {
+            if flags & (1 << 15) != 0 {
+                app.clean_cache();
+            } else if flags & (1 << 16) != 0 {
+                app.reset_settings();
+            } else if flags & (1 << 13) != 0 {
                 app.open_library();
             } else if flags & (1 << 10) != 0 {
                 app.begin_crop();

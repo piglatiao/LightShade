@@ -362,6 +362,8 @@ pub fn render_cache(
             MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
         )?;
     }
+    // Ownership is required for cleanup. A failed marker write must not invalidate a usable wallpaper.
+    let _ = crate::cache::register(&destination);
     Ok(destination)
 }
 struct TempFile(PathBuf);
@@ -717,11 +719,10 @@ mod tests {
             output
         );
         assert_eq!(fs::read(&source).unwrap(), original);
-        assert!(
-            fs::read_dir(&cache_dir)
-                .unwrap()
-                .all(|e| e.unwrap().path().extension().unwrap() == "png")
-        );
+        assert!(fs::read_dir(&cache_dir).unwrap().all(|e| matches!(
+            e.unwrap().path().extension().and_then(|ext| ext.to_str()),
+            Some("png" | "owner")
+        )));
     }
     #[test]
     fn source_crop_background_and_output_size_invalidate_cache() {

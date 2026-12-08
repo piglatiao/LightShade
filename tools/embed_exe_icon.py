@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import argparse
+import os
 import struct
+import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -336,8 +338,18 @@ def embed_icon(source: Path, destination: Path, icon_path: Path) -> None:
         struct.pack_into("<I", pe, optional + directory_count_offset, 3)
 
     destination.parent.mkdir(parents=True, exist_ok=True)
-    destination.write_bytes(pe)
-    verify_embedded_icon(destination.read_bytes(), icon_path)
+    verify_embedded_icon(bytes(pe), icon_path)
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(prefix=destination.name + '.', suffix='.tmp', dir=destination.parent, delete=False) as output:
+            temporary = Path(output.name)
+            output.write(pe)
+            output.flush()
+            os.fsync(output.fileno())
+        os.replace(temporary, destination)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
 
 
 def main() -> None:

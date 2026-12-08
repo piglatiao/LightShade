@@ -7,6 +7,26 @@ use windows::{
     core::{PCWSTR, Result},
 };
 
+pub fn current_paths() -> Result<Vec<std::path::PathBuf>> {
+    use std::os::windows::ffi::OsStringExt;
+    unsafe {
+        let desktop: IDesktopWallpaper =
+            CoCreateInstance(&DesktopWallpaper, None, CLSCTX_LOCAL_SERVER)?;
+        let mut paths = Vec::new();
+        for index in 0..desktop.GetMonitorDevicePathCount()? {
+            let id = desktop.GetMonitorDevicePathAt(index)?;
+            let current = desktop.GetWallpaper(id);
+            CoTaskMemFree(Some(id.0.cast()));
+            let current = current?;
+            paths.push(std::path::PathBuf::from(std::ffi::OsString::from_wide(
+                current.as_wide(),
+            )));
+            CoTaskMemFree(Some(current.0.cast()));
+        }
+        Ok(paths)
+    }
+}
+
 pub fn apply(path: &Path, mode: &crate::config::ImageDisplayMode) -> Result<()> {
     use crate::config::ImageDisplayMode::*;
     unsafe {

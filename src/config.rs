@@ -1,5 +1,6 @@
+use std::cell::Cell;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
@@ -9,7 +10,8 @@ use windows::Win32::Storage::FileSystem::{
 };
 use windows::core::PCWSTR;
 
-pub const CONFIG_VERSION: u32 = 1;
+pub const CONFIG_VERSION: u32 = 2;
+const MAX_CONFIG_BYTES: usize = 8 * 1024 * 1024;
 const APP_DIRECTORY: &str = "LightShade";
 const CONFIG_FILE: &str = "settings.json";
 const CACHE_DIRECTORY: &str = "cache";
@@ -256,7 +258,7 @@ pub struct Paths {
     pub data_dir: PathBuf,
     pub config_file: PathBuf,
     pub cache_dir: PathBuf,
-    preserve_original: bool,
+    preserve_original: Cell<bool>,
 }
 
 pub fn paths() -> io::Result<Paths> {
@@ -267,7 +269,7 @@ pub fn paths() -> io::Result<Paths> {
         config_file: data_dir.join(CONFIG_FILE),
         cache_dir: data_dir.join(CACHE_DIRECTORY),
         data_dir,
-        preserve_original: false,
+        preserve_original: Cell::new(false),
     })
 }
 
@@ -289,22 +291,43 @@ pub fn load() -> io::Result<(Paths, LoadResult)> {
 
 fn load_from(locations: Paths) -> io::Result<(Paths, LoadResult)> {
     let defaults = defaults_for(&locations.data_dir);
-    let bytes = match fs::read(&locations.config_file) {
-        Ok(bytes) => bytes,
+    let bytes = match File::open(&locations.config_file) {
+        Ok(file) => {
+            let mut bytes = Vec::new();
+            file.take(MAX_CONFIG_BYTES as u64 + 1)
+                .read_to_end(&mut bytes)?;
+            bytes
+        }
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             return Ok((locations, LoadResult::Missing(defaults)));
         }
         Err(error) => return Err(error),
     };
+    if bytes.len() > MAX_CONFIG_BYTES {
+        locations.preserve_original.set(true);
+        return Ok((
+            locations,
+            LoadResult::Recovered(
+                defaults,
+                "配置文件超过 8 MiB 上限，已保留原文件并使用默认设置。".into(),
+            ),
+        ));
+    }
     let settings = match serde_json::from_slice::<Settings>(&bytes) {
-        Ok(settings) if settings.version == CONFIG_VERSION => {
+        Ok(settings) if settings.version == CONFIG_VERSION || settings.version == 1 => {
             let mut settings = settings;
+            if settings.version != CONFIG_VERSION {
+                locations.preserve_original.set(true);
+                settings.version = CONFIG_VERSION;
+            }
+            settings.recent_media.truncate(20);
+            settings.slideshow.interval_seconds =
+                settings.slideshow.interval_seconds.clamp(5, 86400);
             settings.user_data_dir = locations.data_dir.to_string_lossy().into_owned();
             settings
         }
         Ok(settings) => {
-            let mut locations = locations;
-            locations.preserve_original = true;
+            locations.preserve_original.set(true);
             return Ok((
                 locations,
                 LoadResult::Recovered(
@@ -317,8 +340,7 @@ fn load_from(locations: Paths) -> io::Result<(Paths, LoadResult)> {
             ));
         }
         Err(error) => {
-            let mut locations = locations;
-            locations.preserve_original = true;
+            locations.preserve_original.set(true);
             return Ok((
                 locations,
                 LoadResult::Recovered(
@@ -339,15 +361,23 @@ pub fn defaults_for(data_dir: &Path) -> Settings {
 
 pub fn save(locations: &Paths, settings: &Settings) -> io::Result<()> {
     fs::create_dir_all(&locations.data_dir)?;
-    if locations.preserve_original && locations.config_file.is_file() {
+    if locations.preserve_original.get() && locations.config_file.is_file() {
         let backup = unique_sibling(&locations.config_file, "recovered");
-        fs::copy(&locations.config_file, backup)?;
+        fs::copy(&locations.config_file, &backup)?;
+        OpenOptions::new().write(true).open(&backup)?.sync_all()?;
+        locations.preserve_original.set(false);
     }
     let mut normalized = settings.clone();
     normalized.version = CONFIG_VERSION;
     normalized.user_data_dir = locations.data_dir.to_string_lossy().into_owned();
     let bytes = serde_json::to_vec_pretty(&normalized)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    if bytes.len() > MAX_CONFIG_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "配置超过 8 MiB 上限，本次会话设置未保存。",
+        ));
+    }
     let (temp, mut file) = create_temp(&locations.config_file)?;
     let write_result = (|| {
         file.write_all(&bytes)?;
@@ -362,6 +392,12 @@ pub fn save(locations: &Paths, settings: &Settings) -> io::Result<()> {
     replace_file(&temp, &locations.config_file).inspect_err(|_| {
         let _ = fs::remove_file(&temp);
     })
+}
+
+pub fn reset(locations: &Paths) -> io::Result<Settings> {
+    let defaults = defaults_for(&locations.data_dir);
+    save(locations, &defaults)?;
+    Ok(defaults)
 }
 
 fn create_temp(destination: &Path) -> io::Result<(PathBuf, File)> {
@@ -447,17 +483,83 @@ mod tests {
     }
 
     fn test_paths(name: &str) -> Paths {
-        let data_dir = std::env::temp_dir().join(format!(
-            "lightshade-config-test-{}-{name}",
-            std::process::id()
-        ));
+        let data_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target/test-data")
+            .join(format!(
+                "lightshade-config-test-{}-{name}",
+                std::process::id()
+            ));
+        assert!(
+            data_dir.starts_with(Path::new(env!("CARGO_MANIFEST_DIR")).join("target/test-data"))
+        );
         let _ = fs::remove_dir_all(&data_dir);
         Paths {
             config_file: data_dir.join(CONFIG_FILE),
             cache_dir: data_dir.join(CACHE_DIRECTORY),
             data_dir,
-            preserve_original: false,
+            preserve_original: Cell::new(false),
         }
+    }
+
+    #[test]
+    fn version_one_migrates_and_only_backs_up_once() {
+        let paths = test_paths("migration");
+        fs::create_dir_all(&paths.data_dir).unwrap();
+        let source = r#"{"version":1,"user_data_dir":"old","current_media":{"path":"中文.png"},"video":{"mute":false},"slideshow":{"paths":["a.png"],"running":true}}"#;
+        fs::write(&paths.config_file, source).unwrap();
+        let (paths, loaded) = load_from(paths).unwrap();
+        let LoadResult::Loaded(settings) = loaded else {
+            panic!()
+        };
+        assert_eq!(settings.version, CONFIG_VERSION);
+        assert!(!settings.video.mute);
+        assert!(settings.slideshow.running);
+        save(&paths, &settings).unwrap();
+        save(&paths, &settings).unwrap();
+        let backups: Vec<_> = fs::read_dir(&paths.data_dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| {
+                p.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .contains("recovered")
+            })
+            .collect();
+        assert_eq!(backups.len(), 1);
+        assert_eq!(fs::read_to_string(&backups[0]).unwrap(), source);
+        assert_eq!(
+            serde_json::from_slice::<Settings>(&fs::read(&paths.config_file).unwrap())
+                .unwrap()
+                .version,
+            CONFIG_VERSION
+        );
+        fs::remove_dir_all(paths.data_dir).unwrap();
+    }
+    #[test]
+    fn unknown_versions_and_reset_preserve_source_data() {
+        let paths = test_paths("reset");
+        fs::create_dir_all(&paths.cache_dir).unwrap();
+        let original = paths.data_dir.join("original.png");
+        fs::write(&original, b"keep original").unwrap();
+        let active_cache = paths.cache_dir.join("active.png");
+        fs::write(&active_cache, b"keep active wallpaper").unwrap();
+        let mut settings = Settings::default();
+        settings.version = CONFIG_VERSION + 1;
+        settings.startup_enabled = true;
+        let json = serde_json::to_vec(&settings).unwrap();
+        fs::write(&paths.config_file, &json).unwrap();
+        let (paths, loaded) = load_from(paths).unwrap();
+        assert!(matches!(loaded, LoadResult::Recovered(..)));
+        assert_eq!(fs::read(&paths.config_file).unwrap(), json);
+        let defaults = reset(&paths).unwrap();
+        assert!(!defaults.startup_enabled);
+        assert!(defaults.current_media.is_none());
+        assert_eq!(fs::read(original).unwrap(), b"keep original");
+        assert_eq!(fs::read(active_cache).unwrap(), b"keep active wallpaper");
+        let (_, loaded) = load_from(paths.clone()).unwrap();
+        assert!(matches!(loaded, LoadResult::Loaded(_)));
+        fs::remove_dir_all(paths.data_dir).unwrap();
     }
 
     #[test]
