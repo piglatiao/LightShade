@@ -239,7 +239,8 @@ impl Picture {
                 dest.Width,
                 dest.Height,
                 source.X,
-                source.Y,
+                // StretchDIBits uses a bottom-relative source origin even for our top-down DIB.
+                self.destination.Height - source.Y - source.Height,
                 source.Width,
                 source.Height,
                 Some(self.pixels.as_ptr().cast()),
@@ -555,6 +556,98 @@ mod tests {
         picture.pixels[(y * picture.destination.Width as usize + x) * 4..][..4]
             .try_into()
             .unwrap()
+    }
+
+    #[test]
+    fn offscreen_gdi_preview_matches_vertical_crop_and_cache_without_opening_windows() {
+        let _com = Apartment::new();
+        let files = Workspace::new();
+        let source = files.fixture(
+            "vertical.jpg",
+            include_bytes!("../tests/fixtures/rotated.jpg"),
+        );
+        let preview = Picture::load(&source, (16, 32), DWPOS_FIT, COLORREF(0x0000ff00)).unwrap();
+        struct Surface {
+            dc: HDC,
+            bitmap: HBITMAP,
+            old: HGDIOBJ,
+            bits: *mut std::ffi::c_void,
+        }
+        impl Drop for Surface {
+            fn drop(&mut self) {
+                unsafe {
+                    SelectObject(self.dc, self.old);
+                    let _ = DeleteObject(self.bitmap.into());
+                    let _ = DeleteDC(self.dc);
+                }
+            }
+        }
+        let surface = unsafe {
+            let dc = CreateCompatibleDC(None);
+            assert!(!dc.is_invalid());
+            let mut bits = ptr::null_mut();
+            let info = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: 16,
+                    biHeight: -16,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let bitmap =
+                CreateDIBSection(Some(dc), &info, DIB_RGB_COLORS, &mut bits, None, 0).unwrap();
+            Surface {
+                dc,
+                bitmap,
+                old: SelectObject(dc, bitmap.into()),
+                bits,
+            }
+        };
+        for (y, channel) in [(0.0, 2usize), (0.5, 0usize)] {
+            let crop = CropRect {
+                x: 0.0,
+                y,
+                width: 1.0,
+                height: 0.5,
+            };
+            preview.paint_mode(
+                surface.dc,
+                crop,
+                RECT {
+                    left: 0,
+                    top: 0,
+                    right: 16,
+                    bottom: 16,
+                },
+                DWPOS_FIT,
+            );
+            unsafe {
+                GdiFlush().ok().unwrap();
+            }
+            let painted =
+                unsafe { std::slice::from_raw_parts(surface.bits as *const u8, 16 * 16 * 4) };
+            assert!(
+                painted[(8 * 16 + 8) * 4 + channel] > 245,
+                "selected y={y} preview has wrong image region"
+            );
+            let output = crop_cache(
+                &source,
+                &files.0.join("cache"),
+                crop,
+                (16, 16),
+                COLORREF(0x0000ff00),
+            )
+            .unwrap();
+            let decoded = Picture::load(&output, (16, 16), DWPOS_STRETCH, COLORREF(0)).unwrap();
+            assert_eq!(
+                &painted[(8 * 16 + 8) * 4..][..3],
+                &pixel(&decoded, 8, 8)[..3]
+            );
+        }
     }
     #[test]
     fn per_monitor_modes_generate_distinct_exact_size_outputs() {

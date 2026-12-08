@@ -101,6 +101,7 @@ impl Video {
             video.engine.SetLoop(loop_playback)?;
             video.engine.SetMuted(mute)?;
             video.engine.SetAutoPlay(false)?;
+            video.engine.SetPreload(MF_MEDIA_ENGINE_PRELOAD_AUTOMATIC)?;
             // Open the selected path as a local file. The URL hint just identifies the container.
             engine_ex.SetSourceFromByteStream(&source, &BSTR::from("wallpaper.mp4"))?;
             Ok(video)

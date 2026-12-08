@@ -574,6 +574,39 @@ mod tests {
     }
 
     #[test]
+    fn failed_atomic_replace_keeps_last_valid_settings_and_removes_temp() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let paths = test_paths("locked-save");
+        save(&paths, &Settings::default()).unwrap();
+        let original = fs::read(&paths.config_file).unwrap();
+        let locked = OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&paths.config_file)
+            .unwrap();
+        let changed = Settings {
+            startup_enabled: true,
+            ..Settings::default()
+        };
+        assert!(save(&paths, &changed).is_err());
+        drop(locked);
+        assert_eq!(fs::read(&paths.config_file).unwrap(), original);
+        assert_eq!(fs::read_dir(&paths.data_dir).unwrap().count(), 1);
+        let blocking_directory = paths.data_dir.join("not-directory");
+        fs::write(&blocking_directory, b"keep").unwrap();
+        let blocked = Paths {
+            data_dir: blocking_directory.clone(),
+            config_file: blocking_directory.join(CONFIG_FILE),
+            cache_dir: blocking_directory.join(CACHE_DIRECTORY),
+            preserve_original: Cell::new(false),
+        };
+        assert!(ensure_directories(blocked.clone()).is_err());
+        assert!(save(&blocked, &changed).is_err());
+        assert_eq!(fs::read(blocking_directory).unwrap(), b"keep");
+        fs::remove_dir_all(paths.data_dir).unwrap();
+    }
+
+    #[test]
     fn damaged_configuration_is_preserved_and_backed_up_before_recovery_save() {
         let paths = test_paths("damaged");
         fs::create_dir_all(&paths.data_dir).unwrap();

@@ -100,7 +100,7 @@ impl Window {
                 font: font(dpi),
                 dpi,
                 availability: Vec::new(),
-                monitors: crate::monitors::enumerate()?,
+                monitors: Vec::new(),
             });
             let mut window = Self { hwnd, state };
             SetWindowLongPtrW(
@@ -161,11 +161,14 @@ impl Window {
         }
     }
     pub fn refresh_monitors(&mut self) {
-        if let Ok(monitors) = crate::monitors::enumerate() {
-            self.state.monitors = monitors;
-        }
         unsafe {
             if let Ok(list) = GetDlgItem(Some(self.hwnd), 414) {
+                let index = SendMessageW(list, LB_GETCURSEL, None, None).0;
+                let previous = usize::try_from(index)
+                    .ok()
+                    .and_then(|i| self.state.monitors.get(i))
+                    .map(|m| m.id.clone());
+                self.state.monitors = crate::monitors::enumerate().unwrap_or_default();
                 SendMessageW(list, LB_RESETCONTENT, None, None);
                 for monitor in &self.state.monitors {
                     let label = wide(&monitor.label());
@@ -175,6 +178,12 @@ impl Window {
                         None,
                         Some(LPARAM(label.as_ptr() as isize)),
                     );
+                }
+                let index = previous
+                    .and_then(|id| self.state.monitors.iter().position(|m| m.id == id))
+                    .unwrap_or(0);
+                if !self.state.monitors.is_empty() {
+                    SendMessageW(list, LB_SETCURSEL, Some(WPARAM(index)), None);
                 }
             }
         }
@@ -516,7 +525,7 @@ unsafe extern "system" fn window_proc(
                         _ => Some(Action::AddRecent(paths)),
                     }
                 }
-                520 | 521 | 522 | 523 | 524 => {
+                520..=524 => {
                     let selected = unsafe {
                         GetDlgItem(Some(hwnd), 414)
                             .ok()
@@ -525,10 +534,13 @@ unsafe extern "system" fn window_proc(
                     let target = if matches!(wparam.0 & 0xffff, 522 | 524) {
                         None
                     } else {
-                        state
-                            .monitors
-                            .get(selected.max(0) as usize)
-                            .map(|monitor| monitor.id.clone())
+                        let Some(monitor) = usize::try_from(selected)
+                            .ok()
+                            .and_then(|i| state.monitors.get(i))
+                        else {
+                            return LRESULT(0);
+                        };
+                        Some(monitor.id.clone())
                     };
                     if matches!(wparam.0 & 0xffff, 523 | 524) {
                         Some(Action::MonitorVideo(target))
