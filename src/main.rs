@@ -11,6 +11,7 @@ mod picture;
 mod playback_state;
 mod slideshow;
 mod video;
+mod video_group;
 mod wallpaper;
 
 use std::cell::Cell;
@@ -21,7 +22,8 @@ use std::time::{Duration, Instant};
 
 use desktop::DesktopWindow;
 use picture::Picture;
-use video::{VIDEO_ENDED, VIDEO_ERROR, VIDEO_READY, Video};
+use video::{VIDEO_ENDED, VIDEO_ERROR, VIDEO_READY};
+use video_group::Playback;
 use windows::Win32::{
     Foundation::*,
     Graphics::{
@@ -157,6 +159,17 @@ extern "system" fn owner_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPAR
         VIDEO_ENDED => pending(|events| events.playback_ended = Some(wparam.0)),
         VIDEO_READY => pending(|events| events.playback_ready = Some(wparam)),
         WM_DISPLAYCHANGE => pending(|events| events.display_changed = true),
+        WM_POWERBROADCAST
+            if matches!(
+                wparam.0 as u32,
+                PBT_APMRESUMEAUTOMATIC | PBT_APMRESUMESUSPEND | PBT_APMRESUMECRITICAL
+            ) =>
+        {
+            pending(|events| {
+                events.display_changed = true;
+                events.refresh = true;
+            })
+        }
         WM_TIMER if wparam.0 == PICTURE_TIMER => pending(|events| events.picture_timer = true),
         WM_TIMER if wparam.0 == VIDEO_TIMER => pending(|events| events.video_timer = true),
         WM_CLOSE => unsafe {
@@ -1097,20 +1110,22 @@ fn full_screen(owner: HWND) -> bool {
         {
             return false;
         }
-        rect.left <= 0
-            && rect.top <= 0
-            && rect.right >= GetSystemMetrics(SM_CXSCREEN)
-            && rect.bottom >= GetSystemMetrics(SM_CYSCREEN)
+        let monitor = windows::Win32::Graphics::Gdi::MonitorFromRect(
+            &rect,
+            windows::Win32::Graphics::Gdi::MONITOR_DEFAULTTONEAREST,
+        );
+        let mut info = windows::Win32::Graphics::Gdi::MONITORINFO {
+            cbSize: size_of::<windows::Win32::Graphics::Gdi::MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if !windows::Win32::Graphics::Gdi::GetMonitorInfoW(monitor, &mut info).as_bool() {
+            return false;
+        }
+        rect.left <= info.rcMonitor.left
+            && rect.top <= info.rcMonitor.top
+            && rect.right >= info.rcMonitor.right
+            && rect.bottom >= info.rcMonitor.bottom
     }
-}
-
-struct Playback {
-    // Shut down Media Foundation before destroying the target HWND.
-    video: Video,
-    window: DesktopWindow,
-    ready: bool,
-    ended: bool,
-    paused: bool,
 }
 
 struct PendingVideo {
@@ -1141,6 +1156,9 @@ struct App {
     playback: Option<Playback>,
     pending_video: Option<PendingVideo>,
     playback_fault: bool,
+    needs_video_rebuild: bool,
+    rebuild_attempts: u8,
+    rebuild_after: Instant,
     picture_preview: Option<PicturePreview>,
     notifications: Option<Notifications>,
     paused: bool,
@@ -1174,30 +1192,14 @@ impl App {
         restoring: bool,
     ) -> Result<()> {
         video::validate(&path)?;
-        let window = DesktopWindow::new().map_err(|error| {
-            Error::new(
-                error.code(),
-                "Windows 桌面壁纸层不可用。请等待资源管理器恢复后重试，或重新启动资源管理器。",
-            )
-        })?;
-        let video = Video::new(
-            window.hwnd(),
-            &path,
-            self.owner,
-            candidate.video.loop_playback,
-            candidate.video.mute,
-        )?;
+        let connected = monitors::enumerate()?;
+        let (playback, fallback) =
+            Playback::new(self.owner, &path, &candidate.video, &connected, restoring)?;
         if unsafe { SetTimer(Some(self.owner), VIDEO_TIMER, 1000, None) } == 0 {
             return Err(Error::from_thread());
         }
         self.pending_video = Some(PendingVideo {
-            playback: Playback {
-                video,
-                window,
-                ready: false,
-                ended: false,
-                paused: true,
-            },
+            playback,
             path,
             settings: candidate,
             started: Instant::now(),
@@ -1205,6 +1207,13 @@ impl App {
         });
         self.notifications
             .get_or_insert_with(|| Notifications::new(self.owner));
+        if fallback {
+            show_error(
+                self.owner,
+                "视频显示器已断开，已回退到主屏。",
+                &Error::new(E_FAIL, "原显示器设置已保留，重新连接后可自动恢复。"),
+            );
+        }
         Ok(())
     }
 
@@ -1224,22 +1233,33 @@ impl App {
         )
         .should_pause();
         if let Some(playback) = &mut self.playback
-            && playback.window.is_alive()
+            && playback.alive()
+            && !self.needs_video_rebuild
         {
             if playback.ready && playback.paused != should_pause {
-                playback.video.set_paused(should_pause)?;
+                playback.set_paused(should_pause)?;
                 playback.paused = should_pause;
             }
             return Ok(());
         }
-        if !self.playback_fault && self.pending_video.is_none() {
+        if !self.playback_fault
+            && self.pending_video.is_none()
+            && Instant::now() >= self.rebuild_after
+        {
             self.stage_video(path, self.settings.clone(), true)?;
+            self.needs_video_rebuild = false;
+            self.rebuild_attempts = 0;
         }
         Ok(())
     }
 
     fn update_or_pause(&mut self) {
         if let Err(error) = self.update_playback() {
+            if self.needs_video_rebuild && self.rebuild_attempts < 5 {
+                self.rebuild_attempts += 1;
+                self.rebuild_after = Instant::now() + Duration::from_secs(2);
+                return;
+            }
             self.playback_fault = true;
             show_error(self.owner, "视频壁纸恢复失败。", &error);
         }
@@ -1249,31 +1269,33 @@ impl App {
         if !self
             .pending_video
             .as_ref()
-            .is_some_and(|v| v.playback.video.id() == id)
+            .is_some_and(|v| v.playback.contains(id))
         {
             return;
         }
+        let was_ended = self.playback.as_ref().is_some_and(|p| p.ended);
         let result = (|| {
-            let pending = self.pending_video.as_ref().unwrap();
-            pending
-                .playback
-                .video
-                .update_layout(pending.playback.window.hwnd())?;
+            let pending = self.pending_video.as_mut().unwrap();
+            if !pending.playback.mark_ready(id)? {
+                return Ok(None);
+            }
             let manual = pending.restoring && self.paused;
+            pending.playback.ended = pending.restoring && was_ended;
             let should_pause = playback_state::state(
                 manual,
                 LOCKED.get(),
                 full_screen(self.owner),
-                false,
+                pending.playback.ended,
                 &pending.settings.video,
             )
             .should_pause();
-            pending.playback.video.set_paused(should_pause)?;
-            pending.playback.window.show()?;
-            Ok(should_pause)
+            pending.playback.set_paused(should_pause)?;
+            pending.playback.show()?;
+            Ok(Some(should_pause))
         })();
         match result {
-            Ok(paused) => {
+            Ok(None) => {}
+            Ok(Some(paused)) => {
                 let mut candidate = self.pending_video.take().unwrap();
                 candidate.playback.ready = true;
                 candidate.playback.paused = paused;
@@ -1283,6 +1305,8 @@ impl App {
                     self.paused = false;
                 }
                 self.playback_fault = false;
+                self.needs_video_rebuild = false;
+                self.rebuild_attempts = 0;
                 self.video_path = Some(candidate.path.clone());
                 // List edits made while this video was loading must survive the handoff.
                 self.settings.video = candidate.settings.video;
@@ -1297,7 +1321,7 @@ impl App {
         if self
             .pending_video
             .as_ref()
-            .is_some_and(|v| v.playback.video.id() == id)
+            .is_some_and(|v| v.playback.contains(id))
         {
             let restoring = self.pending_video.take().unwrap().restoring;
             if restoring {
@@ -1308,9 +1332,9 @@ impl App {
                 "新视频无法播放，已保留之前的壁纸。请尝试本地 H.264 编码的 MP4。",
                 &error,
             );
-        } else if self.playback.as_ref().is_some_and(|v| v.video.id() == id) {
+        } else if self.playback.as_ref().is_some_and(|v| v.contains(id)) {
             if let Some(active) = &mut self.playback {
-                let _ = active.video.set_paused(true);
+                let _ = active.set_paused(true);
                 active.paused = true;
             }
             self.playback_fault = true;
@@ -1329,7 +1353,7 @@ impl App {
             self.paused = false;
         } else if let Some(active) = &mut self.playback {
             if active.ended {
-                let _ = active.video.restart();
+                let _ = active.restart();
                 active.ended = false;
                 self.paused = false;
             } else {
@@ -1372,6 +1396,29 @@ impl App {
         for action in actions {
             use library::Action;
             match action {
+                Action::MonitorVideo(target) => {
+                    let owner = self
+                        .library_window
+                        .as_ref()
+                        .map_or(self.owner, |window| window.hwnd());
+                    match choose_file(owner) {
+                        Ok(Some(path)) if is_video(&path) => {
+                            let mut candidate = self.settings.clone();
+                            candidate.video.target = target
+                                .map_or(config::VideoTarget::All, config::VideoTarget::Monitor);
+                            if let Err(error) = self.apply_candidate(path, candidate) {
+                                show_error(owner, "无法设置视频壁纸。", &error);
+                            }
+                        }
+                        Ok(Some(_)) => show_error(
+                            owner,
+                            "请选择视频文件。",
+                            &Error::new(E_INVALIDARG, "视频壁纸支持 MP4 文件。"),
+                        ),
+                        Err(error) => show_error(owner, "无法打开文件选择器。", &error),
+                        _ => {}
+                    }
+                }
                 Action::MonitorImage { target, choose } => self.edit_monitor_image(target, choose),
                 Action::Close => {
                     self.library_window = None;
@@ -1915,7 +1962,13 @@ impl App {
     }
 
     fn apply(&mut self, path: PathBuf) {
-        self.apply_with_origin(path, false);
+        if is_video(&path) {
+            if let Err(error) = self.stage_video(path, self.settings.clone(), true) {
+                show_error(self.owner, "无法恢复视频壁纸。", &error);
+            }
+        } else {
+            self.apply_with_origin(path, false);
+        }
     }
 
     fn apply_with_origin(&mut self, path: PathBuf, manual: bool) {
@@ -1949,11 +2002,16 @@ impl App {
         }
         if is_video(&path) {
             if self.video_path.as_ref() == Some(&path)
+                && candidate.video.target == self.settings.video.target
                 && let Some(playback) = &self.playback
             {
-                playback
-                    .video
-                    .configure(candidate.video.loop_playback, candidate.video.mute)?;
+                if let Err(error) =
+                    playback.configure(candidate.video.loop_playback, candidate.video.mute)
+                {
+                    let _ = playback
+                        .configure(self.settings.video.loop_playback, self.settings.video.mute);
+                    return Err(error);
+                }
                 self.pending_video = None;
                 self.settings = candidate;
                 self.save_settings();
@@ -2183,6 +2241,9 @@ fn run() -> Result<()> {
         playback: None,
         pending_video: None,
         playback_fault: false,
+        needs_video_rebuild: false,
+        rebuild_attempts: 0,
+        rebuild_after: Instant::now(),
         picture_preview: None,
         notifications: None,
         paused: false,
@@ -2321,7 +2382,7 @@ fn run() -> Result<()> {
         }
         if events.shell_changed {
             let _ = tray.add();
-            app.playback = None;
+            app.playback_fault = false;
         }
         if (events.display_changed || events.shell_changed)
             && app.settings.per_monitor_images
@@ -2358,24 +2419,22 @@ fn run() -> Result<()> {
             app.accept_video(ready.0);
         }
         if let Some(ended) = events.playback_ended
-            && let Some(active) = &mut app.playback
-            && active.video.id() == ended
             && !app.settings.video.loop_playback
+            && let Some(active) = &mut app.playback
         {
-            active.ended = true;
+            active.mark_ended(ended);
         }
-        if events.display_changed {
-            if let Some(active) = &app.playback {
-                let result = active
-                    .window
-                    .resize()
-                    .and_then(|()| active.video.update_layout(active.window.hwnd()));
-                if let Err(error) = result {
-                    app.video_error(active.video.id(), error);
+        if events.display_changed || events.shell_changed {
+            app.playback_fault = false;
+            app.needs_video_rebuild = true;
+            app.rebuild_attempts = 0;
+            app.rebuild_after = Instant::now() + Duration::from_millis(500);
+            if let Some(pending) = app.pending_video.take() {
+                if let Err(error) =
+                    app.stage_video(pending.path, pending.settings, pending.restoring)
+                {
+                    show_error(owner, "视频显示布局更新失败，保留之前的壁纸。", &error);
                 }
-            }
-            if let Some(pending) = &app.pending_video {
-                let _ = pending.playback.window.resize();
             }
         }
         if events.video_timer {
@@ -2383,7 +2442,7 @@ fn run() -> Result<()> {
                 && pending.started.elapsed() > Duration::from_secs(30)
             {
                 app.video_error(
-                    pending.playback.video.id(),
+                    pending.playback.id(),
                     Error::new(E_FAIL, "视频加载超时，请检查本地文件和编码。"),
                 );
             }

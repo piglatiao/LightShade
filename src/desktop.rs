@@ -1,6 +1,6 @@
 use windows::Win32::Foundation::{
     COLORREF, ERROR_CLASS_ALREADY_EXISTS, ERROR_NOT_FOUND, GetLastError, HINSTANCE, HWND, LPARAM,
-    LRESULT, POINT, WPARAM,
+    LRESULT, POINT, RECT, WPARAM,
 };
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, EndPaint, GetMonitorInfoW, HDC, MONITOR_DEFAULTTOPRIMARY, MONITORINFO,
@@ -101,11 +101,12 @@ pub struct DesktopWindow {
     layer: DesktopLayer,
     picture: Option<Box<Picture>>,
     visible: std::cell::Cell<bool>,
+    bounds: Option<RECT>,
 }
 
 impl DesktopWindow {
-    pub fn new() -> Result<Self> {
-        Self::create(DesktopLayer::find()?, None, false)
+    pub fn for_monitor(bounds: RECT) -> Result<Self> {
+        Self::create(DesktopLayer::find()?, None, false, Some(bounds))
     }
 
     pub fn preview(picture: Picture) -> Result<Self> {
@@ -118,10 +119,16 @@ impl DesktopWindow {
             DesktopLayer::find_in_shell(shell)?,
             Some(Box::new(picture)),
             true,
+            None,
         )
     }
 
-    fn create(layer: DesktopLayer, picture: Option<Box<Picture>>, visible: bool) -> Result<Self> {
+    fn create(
+        layer: DesktopLayer,
+        picture: Option<Box<Picture>>,
+        visible: bool,
+        bounds: Option<RECT>,
+    ) -> Result<Self> {
         unsafe {
             let module = GetModuleHandleW(PCWSTR::null())?;
             let instance = HINSTANCE(module.0);
@@ -158,6 +165,7 @@ impl DesktopWindow {
                 layer,
                 picture,
                 visible: std::cell::Cell::new(visible),
+                bounds,
             };
             if let Some(picture) = window.picture.as_deref() {
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, std::ptr::from_ref(picture) as isize);
@@ -206,7 +214,7 @@ impl DesktopWindow {
                 ..Default::default()
             };
             GetMonitorInfoW(primary, &mut monitor).ok()?;
-            let bounds = monitor.rcMonitor;
+            let bounds = self.bounds.unwrap_or(monitor.rcMonitor);
             let mut origin = POINT {
                 x: bounds.left,
                 y: bounds.top,

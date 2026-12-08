@@ -33,6 +33,7 @@ pub enum Action {
     Pause,
     Next,
     Close,
+    MonitorVideo(Option<String>),
     MonitorImage {
         target: Option<String>,
         choose: bool,
@@ -384,6 +385,14 @@ fn controls() -> Vec<(
             button,
             (412, 680, 180, 34),
         ),
+        (523, w!("BUTTON"), "本屏视频…", button, (606, 680, 136, 34)),
+        (
+            524,
+            w!("BUTTON"),
+            "全部屏视频…",
+            button,
+            (752, 680, 136, 34),
+        ),
     ]
     .into_iter()
     .map(|(id, class, text, style, (x, y, w, h))| {
@@ -507,13 +516,13 @@ unsafe extern "system" fn window_proc(
                         _ => Some(Action::AddRecent(paths)),
                     }
                 }
-                520 | 521 | 522 => {
+                520 | 521 | 522 | 523 | 524 => {
                     let selected = unsafe {
                         GetDlgItem(Some(hwnd), 414)
                             .ok()
                             .map_or(-1, |list| SendMessageW(list, LB_GETCURSEL, None, None).0)
                     };
-                    let target = if wparam.0 & 0xffff == 522 {
+                    let target = if matches!(wparam.0 & 0xffff, 522 | 524) {
                         None
                     } else {
                         state
@@ -521,10 +530,14 @@ unsafe extern "system" fn window_proc(
                             .get(selected.max(0) as usize)
                             .map(|monitor| monitor.id.clone())
                     };
-                    Some(Action::MonitorImage {
-                        target,
-                        choose: wparam.0 & 0xffff != 521,
-                    })
+                    if matches!(wparam.0 & 0xffff, 523 | 524) {
+                        Some(Action::MonitorVideo(target))
+                    } else {
+                        Some(Action::MonitorImage {
+                            target,
+                            choose: wparam.0 & 0xffff != 521,
+                        })
+                    }
                 }
                 503 => Some(Action::ClearRecent),
                 504 => Some(Action::AddFiles),

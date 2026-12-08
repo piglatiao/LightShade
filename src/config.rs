@@ -108,6 +108,17 @@ pub struct VideoSettings {
     pub pause_on_fullscreen: bool,
     #[serde(default = "default_true")]
     pub pause_on_lock: bool,
+    #[serde(default)]
+    pub target: VideoTarget,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum VideoTarget {
+    #[default]
+    Primary,
+    All,
+    Monitor(String),
 }
 
 impl Default for VideoSettings {
@@ -117,6 +128,7 @@ impl Default for VideoSettings {
             mute: true,
             pause_on_fullscreen: true,
             pause_on_lock: true,
+            target: VideoTarget::Primary,
         }
     }
 }
