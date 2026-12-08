@@ -18,7 +18,7 @@ use windows::Win32::{
     Foundation::*,
     Graphics::{
         Dwm::{DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute},
-        Gdi::{COLOR_BACKGROUND, GetSysColor},
+        Gdi::{COLOR_BACKGROUND, COLOR_WINDOW, GetSysColor, GetSysColorBrush, UpdateWindow},
     },
     System::{
         Com::{
@@ -43,10 +43,12 @@ use windows::Win32::{
 use windows::core::{Error, HRESULT, PCWSTR, Result, w};
 
 const WINDOW_CLASS: PCWSTR = w!("LightShade.Control.2B2703D7");
+const SETTINGS_CLASS: PCWSTR = w!("LightShade.Settings.2B2703D7");
 const APP_NAME: PCWSTR = w!("LightShade");
 const TRAY_MESSAGE: u32 = WM_APP + 1;
 const CHOOSE_MESSAGE: u32 = WM_APP + 2;
 const FOREGROUND_MESSAGE: u32 = WM_APP + 3;
+const SETTINGS_MODE_MESSAGE: u32 = WM_APP + 4;
 const TRAY_KEY_SELECT: u32 = NIN_SELECT | 1;
 const TRAY_ICON_ID: u32 = 1;
 const PICTURE_TIMER: usize = 1;
@@ -64,6 +66,7 @@ struct Pending {
     picture_timer: bool,
     playback_error: Option<(WPARAM, HRESULT)>,
     playback_ready: Option<WPARAM>,
+    image_mode: Option<usize>,
 }
 
 impl Pending {
@@ -76,6 +79,7 @@ impl Pending {
         picture_timer: false,
         playback_error: None,
         playback_ready: None,
+        image_mode: None,
     };
 }
 
@@ -112,6 +116,7 @@ extern "system" fn owner_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPAR
         },
         CHOOSE_MESSAGE => pending(|events| events.choose = true),
         FOREGROUND_MESSAGE => pending(|events| events.refresh = true),
+        SETTINGS_MODE_MESSAGE => pending(|events| events.image_mode = Some(wparam.0)),
         VIDEO_ERROR => pending(|events| {
             events.playback_error = Some((wparam, HRESULT(lparam.0 as i32)));
         }),
@@ -321,7 +326,8 @@ impl Tray {
     fn menu(&self, paused: Option<bool>, fallback: POINT) -> Result<Action> {
         const CHOOSE: usize = 1;
         const TOGGLE: usize = 2;
-        const EXIT: usize = 3;
+        const SETTINGS: usize = 3;
+        const EXIT: usize = 4;
         struct Menu(HMENU);
         impl Drop for Menu {
             fn drop(&mut self) {
@@ -345,6 +351,7 @@ impl Tray {
             };
             AppendMenuW(menu.0, toggle_flags, TOGGLE, toggle_text)?;
             AppendMenuW(menu.0, MF_SEPARATOR, 0, None)?;
+            AppendMenuW(menu.0, MF_STRING, SETTINGS, w!("设置"))?;
             AppendMenuW(menu.0, MF_STRING, EXIT, w!("退出"))?;
             let icon = NOTIFYICONIDENTIFIER {
                 cbSize: std::mem::size_of::<NOTIFYICONIDENTIFIER>() as u32,
@@ -382,6 +389,7 @@ impl Tray {
             Ok(match selected.0 as usize {
                 CHOOSE => Action::Choose,
                 TOGGLE => Action::Toggle,
+                SETTINGS => Action::Settings,
                 EXIT => Action::Exit,
                 _ => Action::None,
             })
@@ -401,6 +409,7 @@ enum Action {
     None,
     Choose,
     Toggle,
+    Settings,
     Exit,
 }
 
@@ -440,12 +449,236 @@ fn choose_file(owner: HWND) -> Result<Option<PathBuf>> {
     }
 }
 
-fn apply_picture(path: &Path) -> Result<()> {
+fn apply_picture(path: &Path, mode: &config::ImageDisplayMode) -> Result<()> {
     let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
     unsafe {
         let wallpaper: IDesktopWallpaper =
             CoCreateInstance(&DesktopWallpaper, None, CLSCTX_LOCAL_SERVER)?;
+        let position = match mode {
+            config::ImageDisplayMode::Fill => Some(DWPOS_FILL),
+            config::ImageDisplayMode::Fit => Some(DWPOS_FIT),
+            config::ImageDisplayMode::Stretch => Some(DWPOS_STRETCH),
+            _ => None,
+        };
+        if let Some(position) = position {
+            wallpaper.SetPosition(position)?;
+        }
         wallpaper.SetWallpaper(PCWSTR::null(), PCWSTR(wide.as_ptr()))
+    }
+}
+
+thread_local! {
+    static SETTINGS_OWNER: Cell<HWND> = const { Cell::new(HWND(std::ptr::null_mut())) };
+    static SETTINGS_MODE: Cell<usize> = const { Cell::new(0) };
+    static SETTINGS_LOOP: Cell<bool> = const { Cell::new(true) };
+    static SETTINGS_MUTE: Cell<bool> = const { Cell::new(true) };
+}
+
+unsafe extern "system" fn settings_proc(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match message {
+        WM_CREATE => unsafe {
+            let Ok(module) = GetModuleHandleW(PCWSTR::null()) else {
+                return LRESULT(-1);
+            };
+            let instance = HINSTANCE(module.0);
+            let _ = CreateWindowExW(
+                WINDOW_EX_STYLE::default(),
+                w!("STATIC"),
+                w!("图片显示方式"),
+                WS_CHILD | WS_VISIBLE,
+                24,
+                16,
+                340,
+                24,
+                Some(hwnd),
+                None,
+                Some(instance),
+                None,
+            );
+            let options = [
+                w!("沿用 Windows 当前设置"),
+                w!("填充"),
+                w!("适应"),
+                w!("拉伸"),
+            ];
+            for (index, label) in options.into_iter().enumerate() {
+                let id = 101 + index;
+                if let Ok(button) = CreateWindowExW(
+                    WINDOW_EX_STYLE::default(),
+                    w!("BUTTON"),
+                    label,
+                    WS_CHILD
+                        | WS_VISIBLE
+                        | WINDOW_STYLE(BS_AUTORADIOBUTTON as u32)
+                        | if index == 0 {
+                            WS_GROUP
+                        } else {
+                            WINDOW_STYLE::default()
+                        },
+                    32,
+                    42 + index as i32 * 27,
+                    330,
+                    26,
+                    Some(hwnd),
+                    Some(HMENU(id as *mut _)),
+                    Some(instance),
+                    None,
+                ) {
+                    if SETTINGS_MODE.get() == index {
+                        let _ = SendMessageW(button, BM_SETCHECK, Some(WPARAM(1)), Some(LPARAM(0)));
+                    }
+                }
+            }
+            let loop_check = CreateWindowExW(
+                WINDOW_EX_STYLE::default(),
+                w!("BUTTON"),
+                w!("视频循环播放"),
+                WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_AUTOCHECKBOX as u32),
+                32,
+                156,
+                150,
+                26,
+                Some(hwnd),
+                Some(HMENU(201 as *mut _)),
+                Some(instance),
+                None,
+            );
+            if let Ok(button) = loop_check {
+                let _ = SendMessageW(
+                    button,
+                    BM_SETCHECK,
+                    Some(WPARAM(u8::from(SETTINGS_LOOP.get()) as usize)),
+                    Some(LPARAM(0)),
+                );
+            }
+            let mute_check = CreateWindowExW(
+                WINDOW_EX_STYLE::default(),
+                w!("BUTTON"),
+                w!("视频静音"),
+                WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_AUTOCHECKBOX as u32),
+                188,
+                156,
+                130,
+                26,
+                Some(hwnd),
+                Some(HMENU(202 as *mut _)),
+                Some(instance),
+                None,
+            );
+            if let Ok(button) = mute_check {
+                let _ = SendMessageW(
+                    button,
+                    BM_SETCHECK,
+                    Some(WPARAM(u8::from(SETTINGS_MUTE.get()) as usize)),
+                    Some(LPARAM(0)),
+                );
+            }
+            let _ = CreateWindowExW(
+                WINDOW_EX_STYLE::default(),
+                w!("BUTTON"),
+                w!("应用"),
+                WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_DEFPUSHBUTTON as u32),
+                276,
+                194,
+                82,
+                30,
+                Some(hwnd),
+                Some(HMENU(105 as *mut _)),
+                Some(instance),
+                None,
+            );
+            let _ = CreateWindowExW(
+                WINDOW_EX_STYLE::default(),
+                w!("BUTTON"),
+                w!("取消"),
+                WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_PUSHBUTTON as u32),
+                184,
+                194,
+                82,
+                30,
+                Some(hwnd),
+                Some(HMENU(106 as *mut _)),
+                Some(instance),
+                None,
+            );
+            LRESULT(0)
+        },
+        WM_COMMAND => {
+            let id = wparam.0 & 0xffff;
+            if (101..=104).contains(&id) {
+                SETTINGS_MODE.set(id - 101);
+            } else if id == 201 {
+                SETTINGS_LOOP.set(!SETTINGS_LOOP.get());
+            } else if id == 202 {
+                SETTINGS_MUTE.set(!SETTINGS_MUTE.get());
+            } else if id == 105 {
+                let flags = SETTINGS_MODE.get()
+                    | (usize::from(SETTINGS_LOOP.get()) << 8)
+                    | (usize::from(SETTINGS_MUTE.get()) << 9);
+                unsafe {
+                    let _ = PostMessageW(
+                        Some(SETTINGS_OWNER.get()),
+                        SETTINGS_MODE_MESSAGE,
+                        WPARAM(flags),
+                        LPARAM(0),
+                    );
+                }
+            } else if id == 106 {
+                unsafe {
+                    let _ = DestroyWindow(hwnd);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_CLOSE => unsafe {
+            let _ = DestroyWindow(hwnd);
+            LRESULT(0)
+        },
+        _ => unsafe { DefWindowProcW(hwnd, message, wparam, lparam) },
+    }
+}
+
+fn open_settings_window(owner: HWND, mode: usize, loop_playback: bool, mute: bool) -> Result<HWND> {
+    unsafe {
+        let module = GetModuleHandleW(PCWSTR::null())?;
+        let instance = HINSTANCE(module.0);
+        let class = WNDCLASSW {
+            lpfnWndProc: Some(settings_proc),
+            hInstance: instance,
+            hCursor: LoadCursorW(None, IDC_ARROW)?,
+            hbrBackground: GetSysColorBrush(COLOR_WINDOW),
+            lpszClassName: SETTINGS_CLASS,
+            ..Default::default()
+        };
+        if RegisterClassW(&class) == 0 && GetLastError() != ERROR_CLASS_ALREADY_EXISTS {
+            return Err(Error::from_thread());
+        }
+        SETTINGS_OWNER.set(owner);
+        SETTINGS_MODE.set(mode);
+        SETTINGS_LOOP.set(loop_playback);
+        SETTINGS_MUTE.set(mute);
+        let window = CreateWindowExW(
+            WS_EX_DLGMODALFRAME,
+            SETTINGS_CLASS,
+            w!("LightShade 设置"),
+            WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            410,
+            270,
+            Some(owner),
+            None,
+            Some(instance),
+            None,
+        )?;
+        let _ = ShowWindow(window, SW_SHOW);
+        let _ = UpdateWindow(window);
+        Ok(window)
     }
 }
 
@@ -576,6 +809,7 @@ struct App {
     owner: HWND,
     settings: config::Settings,
     locations: Option<config::Paths>,
+    settings_window: Option<HWND>,
     video_path: Option<PathBuf>,
     playback: Option<Playback>,
     picture_preview: Option<PicturePreview>,
@@ -597,7 +831,13 @@ impl App {
         {
             self.playback = None;
             let window = DesktopWindow::new()?;
-            let video = Video::new(window.hwnd(), path, self.owner)?;
+            let video = Video::new(
+                window.hwnd(),
+                path,
+                self.owner,
+                self.settings.video.loop_playback,
+                self.settings.video.mute,
+            )?;
             self.playback = Some(Playback {
                 video,
                 window,
@@ -633,6 +873,58 @@ impl App {
             .retain(|item| item.path != entry.path);
         self.settings.recent_media.insert(0, entry);
         self.settings.recent_media.truncate(20);
+    }
+
+    fn open_settings(&mut self) {
+        if self
+            .settings_window
+            .is_some_and(|window| unsafe { IsWindow(Some(window)).as_bool() })
+        {
+            if let Some(window) = self.settings_window {
+                unsafe {
+                    let _ = ShowWindow(window, SW_SHOW);
+                    let _ = SetForegroundWindow(window);
+                }
+            }
+            return;
+        }
+        let mode = match self.settings.image.mode {
+            config::ImageDisplayMode::System => 0,
+            config::ImageDisplayMode::Fill => 1,
+            config::ImageDisplayMode::Fit => 2,
+            config::ImageDisplayMode::Stretch => 3,
+            config::ImageDisplayMode::Crop => 0,
+        };
+        match open_settings_window(
+            self.owner,
+            mode,
+            self.settings.video.loop_playback,
+            self.settings.video.mute,
+        ) {
+            Ok(window) => self.settings_window = Some(window),
+            Err(error) => show_error(self.owner, "无法打开设置窗口。", &error),
+        }
+    }
+
+    fn set_settings(&mut self, flags: usize) {
+        let mode = flags & 0xff;
+        self.settings.image.mode = match mode {
+            1 => config::ImageDisplayMode::Fill,
+            2 => config::ImageDisplayMode::Fit,
+            3 => config::ImageDisplayMode::Stretch,
+            _ => config::ImageDisplayMode::System,
+        };
+        self.settings.video.loop_playback = flags & (1 << 8) != 0;
+        self.settings.video.mute = flags & (1 << 9) != 0;
+        self.save_settings();
+        if let Some(media) = &self.settings.current_media
+            && media.kind == config::MediaKind::Image
+        {
+            self.apply(PathBuf::from(&media.path));
+        } else if self.video_path.is_some() {
+            self.playback = None;
+            self.update_or_pause();
+        }
     }
 
     fn save_settings(&self) {
@@ -686,7 +978,7 @@ impl App {
                     expires_at: Instant::now() + PICTURE_MAX_LIFETIME,
                 });
             }
-            if let Err(error) = apply_picture(&path) {
+            if let Err(error) = apply_picture(&path, &self.settings.image.mode) {
                 self.clear_picture_preview();
                 show_error(self.owner, "无法设置图片壁纸。", &error);
                 return;
@@ -850,6 +1142,7 @@ fn run() -> Result<()> {
             | config::LoadResult::Recovered(settings, _) => settings.clone(),
         },
         locations,
+        settings_window: None,
         video_path: None,
         playback: None,
         picture_preview: None,
@@ -903,12 +1196,16 @@ fn run() -> Result<()> {
         match action {
             Action::Exit => return Ok(()),
             Action::Choose => app.change(),
+            Action::Settings => app.open_settings(),
             Action::Toggle if app.video_path.is_some() => {
                 app.paused = !app.paused;
                 app.update_or_pause();
                 app.save_settings();
             }
             _ => {}
+        }
+        if let Some(flags) = events.image_mode {
+            app.set_settings(flags);
         }
         if events.shell_changed {
             let _ = tray.add();

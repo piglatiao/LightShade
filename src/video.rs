@@ -62,11 +62,18 @@ impl Drop for MediaFoundation {
 
 pub struct Video {
     engine: IMFMediaEngine,
+    muted: bool,
     _media_foundation: MediaFoundation,
 }
 
 impl Video {
-    pub fn new(hwnd: HWND, path: &Path, owner: HWND) -> Result<Self> {
+    pub fn new(
+        hwnd: HWND,
+        path: &Path,
+        owner: HWND,
+        loop_playback: bool,
+        mute: bool,
+    ) -> Result<Self> {
         let wide_path: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
         unsafe {
             MFStartup(MF_VERSION, MFSTARTUP_FULL)?;
@@ -89,13 +96,20 @@ impl Video {
             attributes.SetUINT64(&MF_MEDIA_ENGINE_PLAYBACK_HWND, hwnd.0 as usize as u64)?;
             let factory: IMFMediaEngineClassFactory =
                 CoCreateInstance(&CLSID_MFMediaEngineClassFactory, None, CLSCTX_INPROC_SERVER)?;
-            let engine = factory.CreateInstance(MF_MEDIA_ENGINE_FORCEMUTE.0 as u32, &attributes)?;
+            let engine_flags = if mute {
+                MF_MEDIA_ENGINE_FORCEMUTE.0 as u32
+            } else {
+                0
+            };
+            let engine = factory.CreateInstance(engine_flags, &attributes)?;
             let video = Self {
                 engine,
+                muted: mute,
                 _media_foundation: media_foundation,
             };
             let engine_ex: IMFMediaEngineEx = video.engine.cast()?;
-            video.engine.SetLoop(true)?;
+            video.engine.SetLoop(loop_playback)?;
+            video.engine.SetMuted(mute)?;
             video.engine.SetAutoPlay(true)?;
             // Open the selected path as a local file. The URL hint just identifies the container.
             engine_ex.SetSourceFromByteStream(&source, &BSTR::from("wallpaper.mp4"))?;
@@ -109,7 +123,7 @@ impl Video {
                 return Err(MF_E_INVALIDMEDIATYPE.into());
             }
             let engine_ex: IMFMediaEngineEx = self.engine.cast()?;
-            if self.engine.HasAudio().as_bool() {
+            if self.muted && self.engine.HasAudio().as_bool() {
                 // Container or codec differences may prevent stream selection. Force-mute still applies.
                 let _ = disable_audio(&engine_ex);
             }
