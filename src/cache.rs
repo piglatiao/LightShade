@@ -111,6 +111,7 @@ pub fn protected_sources(settings: &crate::config::Settings) -> Vec<PathBuf> {
         .iter()
         .chain(settings.recent_media.iter())
         .map(|item| PathBuf::from(&item.path))
+        .chain(settings.main_image.iter().map(PathBuf::from))
         .chain(settings.slideshow.paths.iter().map(PathBuf::from))
         .chain(
             settings

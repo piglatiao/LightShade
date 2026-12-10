@@ -23,6 +23,8 @@ pub struct Settings {
     #[serde(default)]
     pub current_media: Option<MediaEntry>,
     #[serde(default)]
+    pub main_image: Option<String>,
+    #[serde(default)]
     pub recent_media: Vec<MediaEntry>,
     #[serde(default)]
     pub image: ImageSettings,
@@ -224,6 +226,7 @@ impl Default for Settings {
             version: CONFIG_VERSION,
             user_data_dir: String::new(),
             current_media: None,
+            main_image: None,
             recent_media: Vec::new(),
             image: ImageSettings::default(),
             video: VideoSettings::default(),
@@ -242,6 +245,10 @@ fn default_true() -> bool {
 
 pub fn remember_media(settings: &mut Settings, entry: MediaEntry) {
     settings.current_media = Some(entry.clone());
+    remember_recent(settings, entry);
+}
+
+pub fn remember_recent(settings: &mut Settings, entry: MediaEntry) {
     settings
         .recent_media
         .retain(|old| !old.path.eq_ignore_ascii_case(&entry.path));
@@ -321,6 +328,13 @@ fn load_from(locations: Paths) -> io::Result<(Paths, LoadResult)> {
                 settings.version = CONFIG_VERSION;
             }
             settings.recent_media.truncate(20);
+            if settings.main_image.is_none() && !settings.per_monitor_images {
+                settings.main_image = settings
+                    .current_media
+                    .as_ref()
+                    .filter(|media| media.kind == MediaKind::Image)
+                    .map(|media| media.path.clone());
+            }
             settings.slideshow.interval_seconds =
                 settings.slideshow.interval_seconds.clamp(5, 86400);
             settings.user_data_dir = locations.data_dir.to_string_lossy().into_owned();
@@ -641,6 +655,32 @@ mod tests {
 #[cfg(test)]
 mod recent_tests {
     use super::*;
+    #[test]
+    fn importing_a_recent_file_keeps_applied_media_and_preferences() {
+        let mut settings = Settings {
+            main_image: Some("before.png".into()),
+            ..Default::default()
+        };
+        remember_media(
+            &mut settings,
+            MediaEntry {
+                path: "before.png".into(),
+                kind: MediaKind::Image,
+            },
+        );
+        let before = settings.clone();
+        remember_recent(
+            &mut settings,
+            MediaEntry {
+                path: "preview.mp4".into(),
+                kind: MediaKind::Video,
+            },
+        );
+        assert_eq!(settings.recent_media[0].path, "preview.mp4");
+        settings.recent_media = before.recent_media.clone();
+        assert_eq!(settings, before);
+    }
+
     #[test]
     fn remembering_media_deduplicates_case_and_keeps_twenty_newest() {
         let mut settings = Settings::default();

@@ -1,4 +1,4 @@
-"""Embed assets/lightshade.ico in a linked Windows PE executable without extra tools."""
+"""Embed the LightShade icon and Windows UI manifest in a linked PE executable."""
 
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 
+MANIFEST = Path(__file__).resolve().parent.parent / "assets/lightshade.manifest"
 
 @dataclass
 class Directory:
@@ -58,7 +59,7 @@ def read_icon_file(path: Path) -> tuple[list[bytes], bytes]:
     return images, bytes(group)
 
 
-def make_resource_section(images: list[bytes], group: bytes, image_base_rva: int) -> bytes:
+def make_resource_section(images: list[bytes], group: bytes, image_base_rva: int, manifest: bytes) -> bytes:
     root = Directory()
     image_type = Directory()
     group_type = Directory()
@@ -72,6 +73,10 @@ def make_resource_section(images: list[bytes], group: bytes, image_base_rva: int
     group_name = Directory()
     group_name.children.append((0x0409, group))
     group_type.children.append((1, group_name))
+
+    manifest_language = Directory(children=[(0x0409, manifest)])
+    manifest_type = Directory(children=[(1, manifest_language)])
+    root.children.append((24, manifest_type))
 
     directories = [root]
     index = 0
@@ -256,6 +261,46 @@ def verify_embedded_icon(executable: bytes, icon_path: Path) -> None:
             raise ValueError(f"Embedded LightShade icon image {resource_id} does not match the ICO source file.")
 
 
+def read_resource(executable: bytes, resource_type: int, resource_id: int) -> bytes:
+    resource_rva, resource_size, sections = resource_location(executable)
+
+    def offset(relative: int, size: int) -> int:
+        if relative < 0 or relative + size > resource_size:
+            raise ValueError("Resource data is outside its directory.")
+        rva = resource_rva + relative
+        for section in sections:
+            delta = rva - section.virtual_address
+            if 0 <= delta and delta + size <= section.raw_size:
+                start = section.raw_offset + delta
+                if start + size <= len(executable):
+                    return start
+        raise ValueError("Resource does not map to executable data.")
+
+    relative = 0
+    for resource_key in (resource_type, resource_id, 0x0409):
+        start = offset(relative, 16)
+        named, ids = struct.unpack_from("<HH", executable, start + 12)
+        start = offset(relative + 16, (named + ids) * 8)
+        entries = struct.iter_unpack("<II", executable[start:start + (named + ids) * 8])
+        entry = next((value for key, value in entries if key == resource_key), None)
+        if entry is None:
+            raise ValueError(f"Missing resource {resource_type}/{resource_id}.")
+        if resource_key != 0x0409 and entry & 0x80000000 == 0:
+            raise ValueError("Expected a resource directory.")
+        if resource_key == 0x0409 and entry & 0x80000000:
+            raise ValueError("Expected resource data.")
+        relative = entry & 0x7fffffff
+    start = offset(relative, 16)
+    rva, size = struct.unpack_from("<II", executable, start)
+    start = offset(rva - resource_rva, size)
+    return executable[start:start + size]
+
+
+def verify_embedded_manifest(executable: bytes) -> None:
+    if read_resource(executable, 24, 1) != MANIFEST.read_bytes():
+        raise ValueError("Embedded Windows UI/DPI manifest does not match the source.")
+
+
 def embed_icon(source: Path, destination: Path, icon_path: Path) -> None:
     pe = bytearray(source.read_bytes())
     if len(pe) < 0x40 or pe[:2] != b"MZ":
@@ -314,7 +359,7 @@ def embed_icon(source: Path, destination: Path, icon_path: Path) -> None:
         max(virtual_address + max(virtual_size, raw_size) for _, _, virtual_size, virtual_address, raw_size, _ in sections),
         section_alignment,
     )
-    resource_data = make_resource_section(images, group, resource_rva)
+    resource_data = make_resource_section(images, group, resource_rva, MANIFEST.read_bytes())
     raw_offset = align(len(pe), file_alignment)
     raw_size = align(len(resource_data), file_alignment)
 
@@ -339,6 +384,7 @@ def embed_icon(source: Path, destination: Path, icon_path: Path) -> None:
 
     destination.parent.mkdir(parents=True, exist_ok=True)
     verify_embedded_icon(bytes(pe), icon_path)
+    verify_embedded_manifest(bytes(pe))
     temporary = None
     try:
         with tempfile.NamedTemporaryFile(prefix=destination.name + '.', suffix='.tmp', dir=destination.parent, delete=False) as output:
@@ -361,6 +407,7 @@ def main() -> None:
     args = parser.parse_args()
     if args.verify:
         verify_embedded_icon(args.input.read_bytes(), args.icon)
+        verify_embedded_manifest(args.input.read_bytes())
     else:
         embed_icon(args.input, args.output, args.icon)
     print(f"Verified LightShade icon in {args.input if args.verify else args.output}")

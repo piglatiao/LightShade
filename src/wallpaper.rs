@@ -86,7 +86,7 @@ pub fn apply_targets(targets: &[(String, std::path::PathBuf)]) -> Result<()> {
             {
                 return Err(windows::core::Error::new(
                     windows::Win32::Foundation::E_FAIL,
-                    "Windows 当前使用平铺或跨区显示。请先在 LightShade 设置中选择填充、适应或拉伸，再独立设置显示器。",
+                    "Windows 当前使用平铺或跨区显示。请先在壁纸库选择“全部屏幕”并应用填充、适应或拉伸，再独立设置显示器。",
                 ));
             }
             desktop.SetPosition(DWPOS_STRETCH)?;

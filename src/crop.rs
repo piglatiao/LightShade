@@ -47,19 +47,17 @@ pub struct Selection {
     pub lock_ratio: bool,
     pub source_id: String,
     pub target: Target,
-    pub mode: crate::config::ImageDisplayMode,
 }
 pub struct CropWindow {
     hwnd: HWND,
     state: Box<State>,
 }
 struct State {
-    owner: HWND,
+    controller: HWND,
     path: PathBuf,
     picture: Picture,
     source_id: String,
     target: Target,
-    mode: crate::config::ImageDisplayMode,
     crop: CropRect,
     drag: Option<Drag>,
     lock_ratio: bool,
@@ -198,7 +196,7 @@ impl State {
         self.font = font(self.scale(14), 400);
         self.heading = font(self.scale(20), 600);
         unsafe {
-            for id in [301, 302, 303, 304, 305] {
+            for id in [301, 302, 303, 304] {
                 if let Ok(control) = GetDlgItem(Some(hwnd), id) {
                     SendMessageW(
                         control,
@@ -221,19 +219,6 @@ impl State {
             let _ = GetClientRect(hwnd, &mut rect);
         }
         let y = self.layout(hwnd).footer + self.scale(14);
-        unsafe {
-            if let Ok(combo) = GetDlgItem(Some(hwnd), 305) {
-                let _ = SetWindowPos(
-                    combo,
-                    None,
-                    rect.right - self.scale(216),
-                    self.scale(18),
-                    self.scale(192),
-                    self.scale(200),
-                    SWP_NOZORDER | SWP_NOACTIVATE,
-                );
-            }
-        }
         let button_width = self.scale(104);
         for (id, x, width) in [
             (301, self.scale(24), button_width),
@@ -288,12 +273,12 @@ impl Drop for State {
 impl CropWindow {
     pub fn open(
         owner: HWND,
+        controller: HWND,
         path: &Path,
         initial: Option<CropRect>,
         lock_ratio: bool,
         background: COLORREF,
         target: Target,
-        mode: crate::config::ImageDisplayMode,
     ) -> Result<Self> {
         let source_id = picture::source_identity(path)?;
         let picture = Picture::load(
@@ -315,12 +300,11 @@ impl CropWindow {
             crop = crop.fit_aspect(normalized_aspect(picture.source_size(), target.size));
         }
         let mut state = Box::new(State {
-            owner,
+            controller,
             path: path.to_path_buf(),
             picture,
             source_id,
             target,
-            mode,
             crop,
             drag: None,
             lock_ratio,
@@ -373,7 +357,7 @@ impl CropWindow {
                     },
                 ),
                 (304, w!("取消")),
-                (303, w!("确认应用")),
+                (303, w!("保存裁剪")),
             ] {
                 CreateWindowExW(
                     WINDOW_EX_STYLE::default(),
@@ -397,36 +381,6 @@ impl CropWindow {
                     None,
                 )?;
             }
-            let combo = CreateWindowExW(
-                WINDOW_EX_STYLE::default(),
-                w!("COMBOBOX"),
-                PCWSTR::null(),
-                WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(CBS_DROPDOWNLIST as u32),
-                0,
-                0,
-                1,
-                1,
-                Some(hwnd),
-                Some(HMENU(305 as *mut _)),
-                Some(instance),
-                None,
-            )?;
-            for label in ["填充", "适应", "拉伸", "手动裁剪"] {
-                let wide: Vec<u16> = label.encode_utf16().chain([0]).collect();
-                SendMessageW(
-                    combo,
-                    CB_ADDSTRING,
-                    None,
-                    Some(LPARAM(wide.as_ptr() as isize)),
-                );
-            }
-            let index = match window.state.mode {
-                crate::config::ImageDisplayMode::Fit => 1,
-                crate::config::ImageDisplayMode::Stretch => 2,
-                crate::config::ImageDisplayMode::Crop => 3,
-                _ => 0,
-            };
-            SendMessageW(combo, CB_SETCURSEL, Some(WPARAM(index)), None);
             let state = &mut *(GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut State);
             state.recreate_fonts(hwnd);
             let mut bounds = RECT {
@@ -541,9 +495,6 @@ unsafe extern "system" fn window_proc(
         }
         WM_LBUTTONDOWN => unsafe {
             let state = &mut *state_ptr;
-            if state.mode != crate::config::ImageDisplayMode::Crop {
-                return LRESULT(0);
-            }
             let point = client_point(lparam);
             if let Some(anchor) = state.hit_corner(hwnd, point) {
                 state.drag = Some(Drag::Resize { anchor });
@@ -585,9 +536,7 @@ unsafe extern "system" fn window_proc(
             let _ = GetCursorPos(&mut point);
             let _ = ScreenToClient(hwnd, &mut point);
             let state = &*state_ptr;
-            let cursor = if state.mode != crate::config::ImageDisplayMode::Crop {
-                IDC_ARROW
-            } else if state.hit_corner(hwnd, point).is_some() {
+            let cursor = if state.hit_corner(hwnd, point).is_some() {
                 IDC_SIZENWSE
             } else if state
                 .point(hwnd, point, false)
@@ -603,21 +552,6 @@ unsafe extern "system" fn window_proc(
             LRESULT(1)
         },
         WM_COMMAND => {
-            if wparam.0 & 0xffff == 305 && wparam.0 >> 16 == CBN_SELCHANGE as usize {
-                unsafe {
-                    if let Ok(combo) = GetDlgItem(Some(hwnd), 305) {
-                        let index = SendMessageW(combo, CB_GETCURSEL, None, None).0;
-                        (*state_ptr).mode = match index {
-                            1 => crate::config::ImageDisplayMode::Fit,
-                            2 => crate::config::ImageDisplayMode::Stretch,
-                            3 => crate::config::ImageDisplayMode::Crop,
-                            _ => crate::config::ImageDisplayMode::Fill,
-                        };
-                        let _ = InvalidateRect(Some(hwnd), None, false);
-                    }
-                }
-                return LRESULT(0);
-            }
             if wparam.0 >> 16 != BN_CLICKED as usize {
                 return LRESULT(0);
             }
@@ -653,11 +587,10 @@ unsafe extern "system" fn window_proc(
                         lock_ratio: state.lock_ratio,
                         source_id: state.source_id.clone(),
                         target: state.target.clone(),
-                        mode: state.mode.clone(),
                     });
-                    notify(state.owner, hwnd, 1);
+                    notify(state.controller, hwnd, 1);
                 }
-                304 => notify(state.owner, hwnd, 0),
+                304 => notify(state.controller, hwnd, 0),
                 _ => {}
             }
             unsafe {
@@ -666,7 +599,7 @@ unsafe extern "system" fn window_proc(
             LRESULT(0)
         }
         WM_CLOSE => {
-            notify(unsafe { (*state_ptr).owner }, hwnd, 0);
+            notify(unsafe { (*state_ptr).controller }, hwnd, 0);
             LRESULT(0)
         }
         WM_NCDESTROY => unsafe {
@@ -772,9 +705,9 @@ fn paint_window(hwnd: HWND, dc: HDC, state: &State) {
             state.target.size.0,
             state.target.size.1,
             if state.target.all_screens {
-                "应用到全部屏幕，按各屏比例生成"
+                "全部屏幕 · 主屏预览"
             } else {
-                "仅应用到此屏幕"
+                "单屏预览"
             }
         ),
         row(50, 24),
@@ -797,26 +730,13 @@ fn paint_window(hwnd: HWND, dc: HDC, state: &State) {
         COLORREF(0x002c_2925),
     );
     state.picture.paint_crop(dc, CropRect::FULL, layout.image);
-    let (position, crop) = match state.mode {
-        crate::config::ImageDisplayMode::Fit => {
-            (windows::Win32::UI::Shell::DWPOS_FIT, CropRect::FULL)
-        }
-        crate::config::ImageDisplayMode::Stretch => {
-            (windows::Win32::UI::Shell::DWPOS_STRETCH, CropRect::FULL)
-        }
-        crate::config::ImageDisplayMode::Crop => (windows::Win32::UI::Shell::DWPOS_FIT, state.crop),
-        _ => (windows::Win32::UI::Shell::DWPOS_FILL, CropRect::FULL),
-    };
-    state.picture.paint_mode(dc, crop, layout.desktop, position);
+    state.picture.paint_crop(dc, state.crop, layout.desktop);
     let selected = state.selection_rect(hwnd);
     // An outline and four handles keep both bright and dark pictures readable.
     unsafe {
         let dark = CreateSolidBrush(COLORREF(0x003a_3028));
         let light = CreateSolidBrush(COLORREF(0x00ff_ffff));
-        if state.mode == crate::config::ImageDisplayMode::Crop
-            && !dark.is_invalid()
-            && !light.is_invalid()
-        {
+        if !dark.is_invalid() && !light.is_invalid() {
             FrameRect(dc, &selected, dark);
             let inset = RECT {
                 left: selected.left + 1,

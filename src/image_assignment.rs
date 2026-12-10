@@ -1,5 +1,5 @@
 use crate::{
-    config::{ImageSettings, MonitorAssignment},
+    config::{ImageSettings, MediaKind, MonitorAssignment, Settings},
     crop_geometry::normalized_aspect,
     monitors::Monitor,
     picture::{self, Picture},
@@ -55,6 +55,30 @@ pub fn settings(entry: &MonitorAssignment) -> ImageSettings {
         crop_monitor_id: Some(entry.id.clone()),
         crop_lock_to_monitor: entry.crop_lock_to_monitor,
     }
+}
+
+pub fn begin_independent(settings: &mut Settings, monitors: &[Monitor]) -> Result<()> {
+    if settings.per_monitor_images {
+        return Ok(());
+    }
+    settings.monitor_assignments.clear();
+    let path = settings.main_image.as_deref().or_else(|| {
+        settings
+            .current_media
+            .as_ref()
+            .filter(|media| media.kind == MediaKind::Image)
+            .map(|media| media.path.as_str())
+    });
+    if let Some(path) = path {
+        assign(
+            &mut settings.monitor_assignments,
+            monitors,
+            None,
+            Path::new(path),
+            &settings.image,
+        )?;
+    }
+    Ok(())
 }
 pub fn prepare(
     entry: &mut MonitorAssignment,
@@ -183,6 +207,53 @@ mod tests {
             entries
         );
     }
+    #[test]
+    fn switching_to_independent_images_keeps_other_screen_source_mode_and_crop() {
+        let screens = monitors();
+        let image = ImageSettings {
+            mode: ImageDisplayMode::Crop,
+            crop: Some(crate::config::CropRect {
+                x: 0.1,
+                y: 0.2,
+                width: 0.8,
+                height: 0.5,
+            }),
+            crop_source_id: Some("original-id".into()),
+            ..Default::default()
+        };
+        let mut settings = Settings {
+            main_image: Some("original.png".into()),
+            image: image.clone(),
+            ..Default::default()
+        };
+        begin_independent(&mut settings, &screens).unwrap();
+        let before = settings.monitor_assignments[0].clone();
+        let next = ImageSettings {
+            mode: ImageDisplayMode::Fit,
+            ..Default::default()
+        };
+        assign(
+            &mut settings.monitor_assignments,
+            &screens,
+            Some("B"),
+            Path::new("new.png"),
+            &next,
+        )
+        .unwrap();
+        assert_eq!(settings.monitor_assignments[0], before);
+        assert_eq!(before.media_path.as_deref(), Some("original.png"));
+        assert_eq!(before.crop, image.crop);
+        assert_eq!(before.mode, ImageDisplayMode::Crop);
+        assert_eq!(
+            settings.monitor_assignments[1].media_path.as_deref(),
+            Some("new.png")
+        );
+        settings.per_monitor_images = true;
+        let entries = settings.monitor_assignments.clone();
+        begin_independent(&mut settings, &screens).unwrap();
+        assert_eq!(entries, settings.monitor_assignments);
+    }
+
     #[test]
     fn legacy_millionths_crop_loads_into_normalized_rect() {
         let entry:MonitorAssignment=serde_json::from_str(r#"{"id":"A","crop":{"x_millionths":250000,"y_millionths":0,"width_millionths":500000,"height_millionths":1000000}}"#).unwrap();

@@ -5,6 +5,7 @@ mod config;
 mod crop;
 mod crop_geometry;
 mod desktop;
+mod gallery;
 mod image_assignment;
 mod launch;
 mod library;
@@ -14,6 +15,7 @@ mod playback_state;
 mod settings_update;
 mod slideshow;
 mod startup;
+mod thumbnail;
 mod video;
 mod video_events;
 mod video_group;
@@ -73,6 +75,8 @@ const FOREGROUND_MESSAGE: u32 = WM_APP + 3;
 const SETTINGS_MODE_MESSAGE: u32 = WM_APP + 4;
 const CROP_COMPLETE_MESSAGE: u32 = WM_APP + 5;
 const LIBRARY_MESSAGE: u32 = WM_APP + 6;
+const GALLERY_MESSAGE: u32 = WM_APP + 7;
+const THUMBNAIL_MESSAGE: u32 = WM_APP + 8;
 const SLIDESHOW_TIMER: usize = 3;
 const TRAY_KEY_SELECT: u32 = NIN_SELECT | 1;
 const TRAY_ICON_ID: u32 = 1;
@@ -85,6 +89,8 @@ const PICTURE_MAX_LIFETIME: Duration = Duration::from_secs(12);
 #[derive(Clone, Copy)]
 struct Pending {
     choose: bool,
+    open_gallery: bool,
+    gallery_action: bool,
     menu_at: Option<POINT>,
     refresh: bool,
     shell_changed: bool,
@@ -100,6 +106,8 @@ struct Pending {
 impl Pending {
     const EMPTY: Self = Self {
         choose: false,
+        open_gallery: false,
+        gallery_action: false,
         menu_at: None,
         refresh: false,
         shell_changed: false,
@@ -177,15 +185,17 @@ extern "system" fn owner_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPAR
                 // A sent Shell callback can run while GetMessageW is still waiting for a queued message.
                 let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
             },
-            NIN_SELECT | TRAY_KEY_SELECT | WM_LBUTTONDBLCLK => {
-                pending(|events| events.choose = true)
-            }
+            NIN_SELECT | TRAY_KEY_SELECT | WM_LBUTTONUP | WM_LBUTTONDBLCLK => unsafe {
+                pending(|events| events.open_gallery = true);
+                let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
+            },
             _ => {}
         },
         CHOOSE_MESSAGE => pending(|events| events.choose = true),
         FOREGROUND_MESSAGE => pending(|events| events.refresh = true),
         SETTINGS_MODE_MESSAGE => pending(|events| events.image_mode = Some(wparam.0)),
         LIBRARY_MESSAGE => pending(|events| events.library_action = true),
+        GALLERY_MESSAGE => pending(|events| events.gallery_action = true),
         WM_TIMER if wparam.0 == SLIDESHOW_TIMER => pending(|events| events.slideshow_timer = true),
         CROP_COMPLETE_MESSAGE => {
             pending(|events| events.crop_complete = Some((wparam.0, HWND(lparam.0 as _))))
@@ -449,6 +459,7 @@ impl Tray {
         const EXIT: usize = 4;
         const LIBRARY: usize = 5;
         const NEXT: usize = 6;
+        const GALLERY: usize = 7;
         struct Menu(HMENU);
         impl Drop for Menu {
             fn drop(&mut self) {
@@ -459,14 +470,19 @@ impl Tray {
         }
         unsafe {
             let menu = Menu(CreatePopupMenu()?);
-            AppendMenuW(menu.0, MF_STRING, CHOOSE, w!("更换壁纸…"))?;
+            AppendMenuW(menu.0, MF_STRING, GALLERY, w!("我的壁纸"))?;
+            AppendMenuW(menu.0, MF_STRING, CHOOSE, w!("快速换图…"))?;
             let recent = CreatePopupMenu()?;
             for (index, item) in settings.recent_media.iter().take(20).enumerate() {
                 let available = Path::new(&item.path).is_file();
                 let text: Vec<u16> = format!(
                     "{}{}",
                     if available { "" } else { "[不可用] " },
-                    item.path.replace('&', "&&")
+                    Path::new(&item.path)
+                        .file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .replace('&', "&&")
                 )
                 .encode_utf16()
                 .chain([0])
@@ -496,7 +512,7 @@ impl Tray {
                 NEXT,
                 w!("下一张图片"),
             )?;
-            AppendMenuW(menu.0, MF_STRING, LIBRARY, w!("最近使用与轮播…"))?;
+            AppendMenuW(menu.0, MF_STRING, LIBRARY, w!("轮播…"))?;
             let status: Vec<u16> = state.text().encode_utf16().chain([0]).collect();
             AppendMenuW(menu.0, MF_STRING | MF_GRAYED, 0, PCWSTR(status.as_ptr()))?;
             let toggle_text = if state == playback_state::State::Ended {
@@ -556,6 +572,7 @@ impl Tray {
                 SETTINGS => Action::Settings,
                 EXIT => Action::Exit,
                 LIBRARY => Action::Library,
+                GALLERY => Action::Gallery,
                 NEXT => Action::Next,
                 id if (1000..1020).contains(&id) => Action::Recent(id - 1000),
                 _ => Action::None,
@@ -578,6 +595,7 @@ enum Action {
     Toggle,
     Settings,
     Library,
+    Gallery,
     Next,
     Recent(usize),
     Exit,
@@ -626,11 +644,8 @@ fn apply_picture(path: &Path, mode: &config::ImageDisplayMode) -> Result<()> {
 thread_local! {
     static SETTINGS_WINDOW: Cell<HWND> = const { Cell::new(HWND(std::ptr::null_mut())) };
     static SETTINGS_OWNER: Cell<HWND> = const { Cell::new(HWND(std::ptr::null_mut())) };
-    static SETTINGS_MODE: Cell<usize> = const { Cell::new(0) };
     static SETTINGS_STARTUP: Cell<bool> = const { Cell::new(false) };
     static SETTINGS_STARTUP_INFO: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
-    static SETTINGS_LOOP: Cell<bool> = const { Cell::new(true) };
-    static SETTINGS_MUTE: Cell<bool> = const { Cell::new(true) };
     static SETTINGS_FULLSCREEN: Cell<bool> = const { Cell::new(true) };
     static SETTINGS_LOCK: Cell<bool> = const { Cell::new(true) };
     static SETTINGS_DPI: Cell<u32> = const { Cell::new(96) };
@@ -651,284 +666,114 @@ unsafe extern "system" fn settings_proc(
             };
             let instance = HINSTANCE(module.0);
             settings_fonts(GetDpiForWindow(hwnd).max(96));
-            let _ = CreateWindowExW(
-                WINDOW_EX_STYLE::default(),
-                w!("STATIC"),
-                w!("图片显示方式"),
-                WS_CHILD | WS_VISIBLE,
-                24,
-                18,
-                360,
-                28,
-                Some(hwnd),
-                Some(HMENU(110 as *mut _)),
-                Some(instance),
-                None,
-            );
-            let _ = CreateWindowExW(
-                WINDOW_EX_STYLE::default(),
-                w!("STATIC"),
-                w!("视频播放"),
-                WS_CHILD | WS_VISIBLE,
-                24,
-                166,
-                360,
-                22,
-                Some(hwnd),
-                Some(HMENU(111 as *mut _)),
-                Some(instance),
-                None,
-            );
-            let _ = CreateWindowExW(
-                WINDOW_EX_STYLE::default(),
-                w!("BUTTON"),
-                w!("手动裁剪…"),
-                WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_PUSHBUTTON as u32),
-                296,
-                18,
-                104,
-                28,
-                Some(hwnd),
-                Some(HMENU(107 as *mut _)),
-                Some(instance),
-                None,
-            );
-            let options = [w!("跟随系统"), w!("填充"), w!("适应"), w!("拉伸")];
-            for (index, label) in options.into_iter().enumerate() {
-                let id = 101 + index;
-                if let Ok(button) = CreateWindowExW(
-                    WINDOW_EX_STYLE::default(),
-                    w!("BUTTON"),
-                    label,
-                    WS_CHILD
-                        | WS_VISIBLE
-                        | WS_TABSTOP
-                        | WINDOW_STYLE(BS_AUTORADIOBUTTON as u32)
-                        | if index == 0 {
-                            WS_GROUP
-                        } else {
-                            WINDOW_STYLE::default()
-                        },
-                    32 + (index % 2) as i32 * 180,
-                    60 + (index / 2) as i32 * 42,
-                    170,
-                    32,
-                    Some(hwnd),
-                    Some(HMENU(id as *mut _)),
-                    Some(instance),
-                    None,
-                ) {
-                    if SETTINGS_MODE.get() == index {
-                        let _ = SendMessageW(button, BM_SETCHECK, Some(WPARAM(1)), Some(LPARAM(0)));
+            let push = WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32);
+            let check = WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32);
+            SETTINGS_STARTUP_INFO.with(|info| {
+                let info: Vec<u16> = info.borrow().encode_utf16().chain([0]).collect();
+                for (id, class, label, style, (x, y, width, height)) in [
+                    (
+                        110,
+                        w!("STATIC"),
+                        w!("常规"),
+                        WINDOW_STYLE(0),
+                        (24, 20, 352, 24),
+                    ),
+                    (
+                        211,
+                        w!("BUTTON"),
+                        w!("登录 Windows 后自动启动"),
+                        check,
+                        (24, 52, 352, 32),
+                    ),
+                    (
+                        212,
+                        w!("STATIC"),
+                        PCWSTR(info.as_ptr()),
+                        WINDOW_STYLE(0),
+                        (24, 90, 352, 42),
+                    ),
+                    (
+                        111,
+                        w!("STATIC"),
+                        w!("自动暂停"),
+                        WINDOW_STYLE(0),
+                        (24, 144, 352, 24),
+                    ),
+                    (
+                        203,
+                        w!("BUTTON"),
+                        w!("全屏时暂停视频"),
+                        check,
+                        (24, 177, 168, 32),
+                    ),
+                    (
+                        204,
+                        w!("BUTTON"),
+                        w!("锁屏时暂停视频"),
+                        check,
+                        (202, 177, 174, 32),
+                    ),
+                    (
+                        112,
+                        w!("STATIC"),
+                        w!("数据管理"),
+                        WINDOW_STYLE(0),
+                        (24, 230, 352, 24),
+                    ),
+                    (
+                        213,
+                        w!("BUTTON"),
+                        w!("清理未使用缓存"),
+                        push,
+                        (24, 264, 168, 36),
+                    ),
+                    (
+                        214,
+                        w!("BUTTON"),
+                        w!("重置应用设置…"),
+                        push,
+                        (202, 264, 174, 36),
+                    ),
+                    (106, w!("BUTTON"), w!("取消"), push, (198, 328, 82, 38)),
+                    (
+                        105,
+                        w!("BUTTON"),
+                        w!("保存设置"),
+                        WS_TABSTOP | WINDOW_STYLE(BS_DEFPUSHBUTTON as u32),
+                        (288, 328, 88, 38),
+                    ),
+                ] {
+                    if let Ok(control) = CreateWindowExW(
+                        WINDOW_EX_STYLE::default(),
+                        class,
+                        label,
+                        WS_CHILD | WS_VISIBLE | style,
+                        x,
+                        y,
+                        width,
+                        height,
+                        Some(hwnd),
+                        Some(HMENU(id as *mut _)),
+                        Some(instance),
+                        None,
+                    ) {
+                        let initial = match id {
+                            211 => Some(SETTINGS_STARTUP.get()),
+                            203 => Some(SETTINGS_FULLSCREEN.get()),
+                            204 => Some(SETTINGS_LOCK.get()),
+                            _ => None,
+                        };
+                        if let Some(checked) = initial {
+                            SendMessageW(
+                                control,
+                                BM_SETCHECK,
+                                Some(WPARAM(usize::from(checked))),
+                                None,
+                            );
+                        }
                     }
                 }
-            }
-            if let Ok(button) = CreateWindowExW(
-                WINDOW_EX_STYLE::default(),
-                w!("BUTTON"),
-                w!("手动裁剪"),
-                WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_AUTORADIOBUTTON as u32),
-                32,
-                136,
-                170,
-                28,
-                Some(hwnd),
-                Some(HMENU(108 as *mut _)),
-                Some(instance),
-                None,
-            ) {
-                if SETTINGS_MODE.get() == 4 {
-                    SendMessageW(button, BM_SETCHECK, Some(WPARAM(1)), Some(LPARAM(0)));
-                }
-            }
-            let loop_check = CreateWindowExW(
-                WINDOW_EX_STYLE::default(),
-                w!("BUTTON"),
-                w!("视频循环播放"),
-                WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_AUTOCHECKBOX as u32),
-                32,
-                194,
-                160,
-                32,
-                Some(hwnd),
-                Some(HMENU(201 as *mut _)),
-                Some(instance),
-                None,
-            );
-            if let Ok(button) = loop_check {
-                let _ = SendMessageW(
-                    button,
-                    BM_SETCHECK,
-                    Some(WPARAM(u8::from(SETTINGS_LOOP.get()) as usize)),
-                    Some(LPARAM(0)),
-                );
-            }
-            let mute_check = CreateWindowExW(
-                WINDOW_EX_STYLE::default(),
-                w!("BUTTON"),
-                w!("视频静音"),
-                WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_AUTOCHECKBOX as u32),
-                210,
-                194,
-                140,
-                32,
-                Some(hwnd),
-                Some(HMENU(202 as *mut _)),
-                Some(instance),
-                None,
-            );
-            if let Ok(button) = mute_check {
-                let _ = SendMessageW(
-                    button,
-                    BM_SETCHECK,
-                    Some(WPARAM(u8::from(SETTINGS_MUTE.get()) as usize)),
-                    Some(LPARAM(0)),
-                );
-            }
-            let _ = CreateWindowExW(
-                WINDOW_EX_STYLE::default(),
-                w!("BUTTON"),
-                w!("应用"),
-                WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_DEFPUSHBUTTON as u32),
-                298,
-                468,
-                94,
-                34,
-                Some(hwnd),
-                Some(HMENU(105 as *mut _)),
-                Some(instance),
-                None,
-            );
-            let _ = CreateWindowExW(
-                WINDOW_EX_STYLE::default(),
-                w!("BUTTON"),
-                w!("取消"),
-                WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_PUSHBUTTON as u32),
-                194,
-                468,
-                94,
-                34,
-                Some(hwnd),
-                Some(HMENU(106 as *mut _)),
-                Some(instance),
-                None,
-            );
-            for (id, label, x, checked) in [
-                (203, w!("全屏时暂停"), 32, SETTINGS_FULLSCREEN.get()),
-                (204, w!("锁屏时暂停"), 210, SETTINGS_LOCK.get()),
-            ] {
-                if let Ok(button) = CreateWindowExW(
-                    WINDOW_EX_STYLE::default(),
-                    w!("BUTTON"),
-                    label,
-                    WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32),
-                    x,
-                    230,
-                    170,
-                    30,
-                    Some(hwnd),
-                    Some(HMENU(id as *mut _)),
-                    Some(instance),
-                    None,
-                ) {
-                    SendMessageW(
-                        button,
-                        BM_SETCHECK,
-                        Some(WPARAM(usize::from(checked))),
-                        None,
-                    );
-                }
-            }
-            for (id, label, y) in [
-                (205, w!(""), 270),
-                (206, w!("退出后视频停止，图片壁纸继续显示。"), 296),
-            ] {
-                let _ = CreateWindowExW(
-                    WINDOW_EX_STYLE::default(),
-                    w!("STATIC"),
-                    label,
-                    WS_CHILD | WS_VISIBLE,
-                    24,
-                    y,
-                    384,
-                    28,
-                    Some(hwnd),
-                    Some(HMENU(id as *mut _)),
-                    Some(instance),
-                    None,
-                );
-            }
-            let _ = CreateWindowExW(
-                WINDOW_EX_STYLE::default(),
-                w!("BUTTON"),
-                w!("最近与轮播…"),
-                WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32),
-                24,
-                468,
-                150,
-                34,
-                Some(hwnd),
-                Some(HMENU(109 as *mut _)),
-                Some(instance),
-                None,
-            );
-            if let Ok(button) = CreateWindowExW(
-                WINDOW_EX_STYLE::default(),
-                w!("BUTTON"),
-                w!("登录 Windows 后自动启动"),
-                WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32),
-                32,
-                330,
-                370,
-                28,
-                Some(hwnd),
-                Some(HMENU(211 as *mut _)),
-                Some(instance),
-                None,
-            ) {
-                SendMessageW(
-                    button,
-                    BM_SETCHECK,
-                    Some(WPARAM(usize::from(SETTINGS_STARTUP.get()))),
-                    None,
-                );
-            }
-            SETTINGS_STARTUP_INFO.with(|info| {
-                let text: Vec<u16> = info.borrow().encode_utf16().chain([0]).collect();
-                let _ = CreateWindowExW(
-                    WINDOW_EX_STYLE::default(),
-                    w!("STATIC"),
-                    PCWSTR(text.as_ptr()),
-                    WS_CHILD | WS_VISIBLE,
-                    24,
-                    364,
-                    384,
-                    38,
-                    Some(hwnd),
-                    Some(HMENU(212 as *mut _)),
-                    Some(instance),
-                    None,
-                );
             });
-            for (id, label, x) in [
-                (213, w!("清理未使用缓存"), 24),
-                (214, w!("重置应用设置…"), 220),
-            ] {
-                let _ = CreateWindowExW(
-                    WINDOW_EX_STYLE::default(),
-                    w!("BUTTON"),
-                    label,
-                    WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32),
-                    x,
-                    414,
-                    180,
-                    34,
-                    Some(hwnd),
-                    Some(HMENU(id as *mut _)),
-                    Some(instance),
-                    None,
-                );
-            }
             let _ = EnumChildWindows(Some(hwnd), Some(style_settings_child), LPARAM(96));
             LRESULT(0)
         },
@@ -976,69 +821,34 @@ unsafe extern "system" fn settings_proc(
                 2 => 106,
                 id => id,
             };
-            if (101..=104).contains(&id) {
-                SETTINGS_MODE.set(id - 101);
-            } else if id == 108 {
-                SETTINGS_MODE.set(4);
-            } else if id == 201 {
-                SETTINGS_LOOP.set(!SETTINGS_LOOP.get());
-            } else if id == 202 {
-                SETTINGS_MUTE.set(!SETTINGS_MUTE.get());
-            } else if id == 213 || id == 214 {
-                unsafe {
-                    let _ = PostMessageW(
-                        Some(SETTINGS_OWNER.get()),
-                        SETTINGS_MODE_MESSAGE,
-                        WPARAM(if id == 213 { 1 << 15 } else { 1 << 16 }),
-                        LPARAM(0),
-                    );
-                }
-            } else if id == 211 {
-                SETTINGS_STARTUP.set(!SETTINGS_STARTUP.get());
-            } else if id == 203 {
-                SETTINGS_FULLSCREEN.set(!SETTINGS_FULLSCREEN.get());
-            } else if id == 204 {
-                SETTINGS_LOCK.set(!SETTINGS_LOCK.get());
-            } else if id == 105 {
-                let flags = SETTINGS_MODE.get()
-                    | (usize::from(SETTINGS_LOOP.get()) << 8)
-                    | (usize::from(SETTINGS_MUTE.get()) << 9)
-                    | (usize::from(SETTINGS_FULLSCREEN.get()) << 11)
-                    | (usize::from(SETTINGS_LOCK.get()) << 12)
-                    | (usize::from(SETTINGS_STARTUP.get()) << 14);
-                unsafe {
+            match id {
+                211 => SETTINGS_STARTUP.set(!SETTINGS_STARTUP.get()),
+                203 => SETTINGS_FULLSCREEN.set(!SETTINGS_FULLSCREEN.get()),
+                204 => SETTINGS_LOCK.set(!SETTINGS_LOCK.get()),
+                105 | 213 | 214 => unsafe {
+                    let flags = match id {
+                        213 => 1 << 15,
+                        214 => 1 << 16,
+                        _ => {
+                            (usize::from(SETTINGS_FULLSCREEN.get()) << 11)
+                                | (usize::from(SETTINGS_LOCK.get()) << 12)
+                                | (usize::from(SETTINGS_STARTUP.get()) << 14)
+                        }
+                    };
                     let _ = PostMessageW(
                         Some(SETTINGS_OWNER.get()),
                         SETTINGS_MODE_MESSAGE,
                         WPARAM(flags),
                         LPARAM(0),
                     );
+                    if id == 105 {
+                        let _ = DestroyWindow(hwnd);
+                    }
+                },
+                106 => unsafe {
                     let _ = DestroyWindow(hwnd);
-                }
-            } else if id == 106 {
-                unsafe {
-                    let _ = DestroyWindow(hwnd);
-                }
-            } else if id == 109 {
-                unsafe {
-                    let _ = PostMessageW(
-                        Some(SETTINGS_OWNER.get()),
-                        SETTINGS_MODE_MESSAGE,
-                        WPARAM(1 << 13),
-                        LPARAM(0),
-                    );
-                    let _ = DestroyWindow(hwnd);
-                }
-            } else if id == 107 {
-                unsafe {
-                    let _ = PostMessageW(
-                        Some(SETTINGS_OWNER.get()),
-                        SETTINGS_MODE_MESSAGE,
-                        WPARAM(1 << 10),
-                        LPARAM(0),
-                    );
-                    let _ = DestroyWindow(hwnd);
-                }
+                },
+                _ => {}
             }
             LRESULT(0)
         }
@@ -1084,7 +894,7 @@ unsafe extern "system" fn style_settings_child(child: HWND, old_dpi: LPARAM) -> 
             );
         }
         let id = GetDlgCtrlID(child);
-        let font = if id == 110 || id == 111 {
+        let font = if (110..=112).contains(&id) {
             SETTINGS_HEADING_FONT.get()
         } else {
             SETTINGS_FONT.get()
@@ -1137,7 +947,6 @@ fn current_settings_window() -> Option<HWND> {
 
 fn open_settings_window(
     owner: HWND,
-    mode: usize,
     video: &config::VideoSettings,
     startup_enabled: bool,
 ) -> Result<HWND> {
@@ -1156,15 +965,12 @@ fn open_settings_window(
             return Err(Error::from_thread());
         }
         SETTINGS_OWNER.set(owner);
-        SETTINGS_MODE.set(mode);
         SETTINGS_STARTUP.set(startup_enabled);
         SETTINGS_STARTUP_INFO.with(|slot| {
             *slot.borrow_mut() = startup::status()
                 .map(|s| s.text().to_string())
                 .unwrap_or_else(|e| format!("无法检查启动快捷方式：{e}"))
         });
-        SETTINGS_LOOP.set(video.loop_playback);
-        SETTINGS_MUTE.set(video.mute);
         SETTINGS_FULLSCREEN.set(video.pause_on_fullscreen);
         SETTINGS_LOCK.set(video.pause_on_lock);
         let window = CreateWindowExW(
@@ -1184,8 +990,8 @@ fn open_settings_window(
         SETTINGS_WINDOW.set(window);
         let dpi = GetDpiForWindow(window).max(96);
         let mut bounds = RECT {
-            right: (424 * dpi / 96) as i32,
-            bottom: (520 * dpi / 96) as i32,
+            right: (400 * dpi / 96) as i32,
+            bottom: (390 * dpi / 96) as i32,
             ..Default::default()
         };
         windows::Win32::UI::HiDpi::AdjustWindowRectExForDpi(
@@ -1348,6 +1154,7 @@ struct PendingVideo {
     settings: config::Settings,
     started: Instant,
     restoring: bool,
+    report_to_gallery: bool,
 }
 
 struct PicturePreview {
@@ -1363,6 +1170,7 @@ struct App {
     locations: Option<config::Paths>,
     crop_window: Option<crop::CropWindow>,
     library_window: Option<library::Window>,
+    gallery_window: Option<gallery::Gallery>,
     slide_clock: slideshow::Clock,
     random_seed: u64,
     video_path: Option<PathBuf>,
@@ -1417,6 +1225,7 @@ impl App {
             settings: candidate,
             started: Instant::now(),
             restoring,
+            report_to_gallery: false,
         });
         self.notifications
             .get_or_insert_with(|| Notifications::new(self.owner));
@@ -1525,6 +1334,9 @@ impl App {
                 self.settings.video = candidate.settings.video;
                 self.record_media(&candidate.path);
                 self.save_settings();
+                if candidate.report_to_gallery {
+                    self.gallery_feedback("视频壁纸已应用。");
+                }
             }
             Err(error) => self.video_error(id, error),
         }
@@ -1536,15 +1348,19 @@ impl App {
             .as_ref()
             .is_some_and(|v| v.playback.contains(id))
         {
-            let restoring = self.pending_video.take().unwrap().restoring;
-            if restoring {
+            let candidate = self.pending_video.take().unwrap();
+            if candidate.restoring {
                 self.playback_fault = true;
             }
-            show_error(
-                self.owner,
-                "新视频无法播放，已保留之前的壁纸。请尝试本地 H.264 编码的 MP4。",
-                &error,
-            );
+            if candidate.report_to_gallery && self.gallery_window.is_some() {
+                self.gallery_feedback(&format!("视频壁纸应用失败。{error}"));
+            } else {
+                show_error(
+                    self.owner,
+                    "新视频无法播放，已保留之前的壁纸。请尝试本地 H.264 编码的 MP4。",
+                    &error,
+                );
+            }
         } else if self.playback.as_ref().is_some_and(|v| v.contains(id)) {
             if let Some(active) = &mut self.playback {
                 let _ = active.set_paused(true);
@@ -1579,15 +1395,7 @@ impl App {
     }
 
     fn record_media(&mut self, path: &Path) {
-        let entry = config::MediaEntry {
-            path: path.to_string_lossy().into_owned(),
-            kind: if is_video(path) {
-                config::MediaKind::Video
-            } else {
-                config::MediaKind::Image
-            },
-        };
-        config::remember_media(&mut self.settings, entry);
+        config::remember_media(&mut self.settings, media_entry(path));
     }
 
     fn open_library(&mut self) {
@@ -1597,7 +1405,7 @@ impl App {
         }
         match library::Window::open(self.owner, &self.settings) {
             Ok(window) => self.library_window = Some(window),
-            Err(error) => show_error(self.owner, "无法打开最近使用与轮播。", &error),
+            Err(error) => show_error(self.owner, "无法打开轮播窗口。", &error),
         }
     }
 
@@ -1609,44 +1417,14 @@ impl App {
         for action in actions {
             use library::Action;
             match action {
-                Action::MonitorVideo(target) => {
-                    let owner = self
-                        .library_window
-                        .as_ref()
-                        .map_or(self.owner, |window| window.hwnd());
-                    match choose_file(owner) {
-                        Ok(Some(path)) if is_video(&path) => {
-                            let mut candidate = self.settings.clone();
-                            candidate.video.target = target
-                                .map_or(config::VideoTarget::All, config::VideoTarget::Monitor);
-                            if let Err(error) = self.apply_candidate(path, candidate) {
-                                show_error(owner, "无法设置视频壁纸。", &error);
-                            }
-                        }
-                        Ok(Some(_)) => show_error(
-                            owner,
-                            "请选择视频文件。",
-                            &Error::new(E_INVALIDARG, "视频壁纸支持 MP4 文件。"),
-                        ),
-                        Err(error) => show_error(owner, "无法打开文件选择器。", &error),
-                        _ => {}
-                    }
-                }
-                Action::MonitorImage { target, choose } => self.edit_monitor_image(target, choose),
                 Action::Close => {
                     self.library_window = None;
                     break;
                 }
-                Action::Use(path) => self.apply_manual(PathBuf::from(path)),
-                Action::RemoveRecent(paths) => {
-                    self.settings
-                        .recent_media
-                        .retain(|item| !paths.contains(&item.path));
-                    self.save_settings();
-                }
-                Action::ClearRecent => {
-                    self.settings.recent_media.clear();
-                    self.save_settings();
+                Action::MoveSlide { path, direction } => {
+                    if library::move_slide(&mut self.settings.slideshow, &path, direction) {
+                        self.save_settings();
+                    }
                 }
                 Action::AddFiles => {
                     let owner = self
@@ -1813,16 +1591,8 @@ impl App {
             }
             return;
         }
-        let mode = match self.settings.image.mode {
-            config::ImageDisplayMode::System => 0,
-            config::ImageDisplayMode::Fill => 1,
-            config::ImageDisplayMode::Fit => 2,
-            config::ImageDisplayMode::Stretch => 3,
-            config::ImageDisplayMode::Crop => 4,
-        };
         match open_settings_window(
             self.owner,
-            mode,
             &self.settings.video,
             self.settings.startup_enabled,
         ) {
@@ -1831,270 +1601,259 @@ impl App {
         }
     }
 
-    fn begin_crop(&mut self) {
-        if let Some(window) = &self.crop_window {
+    fn set_settings(&mut self, flags: usize) {
+        settings_update::apply(&mut self.settings, flags);
+        if let Some(pending) = &mut self.pending_video {
+            settings_update::apply(&mut pending.settings, flags);
+        }
+        let startup_enabled = flags & (1 << 14) != 0;
+        match startup::set_enabled(startup_enabled) {
+            Ok(()) => self.settings.startup_enabled = startup_enabled,
+            Err(error) => show_error(self.owner, "开机启动设置失败。", &error),
+        }
+        self.save_settings();
+        self.update_or_pause();
+    }
+
+    fn open_gallery(&mut self) {
+        if let Some(window) = &self.gallery_window {
             window.show();
             return;
         }
-        let Some(media) = self.settings.current_media.as_ref() else {
-            show_error(
-                self.owner,
-                "请先选择图片壁纸。",
-                &Error::new(E_INVALIDARG, "设置图片后即可手动裁剪。"),
-            );
-            return;
-        };
-        if media.kind == config::MediaKind::Video {
-            show_error(
-                self.owner,
-                "当前壁纸不能裁剪。",
-                &Error::new(E_INVALIDARG, "手动裁剪只适用于图片壁纸。"),
-            );
-            return;
-        }
-        let path = PathBuf::from(&media.path);
-        let opened = (|| {
-            let target = crop::primary_target()?;
-            let identity = picture::source_identity(&path)?;
-            let initial = (self.settings.image.crop_source_id.as_deref()
-                == Some(identity.as_str()))
-            .then_some(self.settings.image.crop)
-            .flatten();
-            crop::CropWindow::open(
-                self.owner,
-                &path,
-                initial,
-                self.settings.image.crop_lock_to_monitor,
-                COLORREF(unsafe { GetSysColor(COLOR_BACKGROUND) }),
-                target,
-                config::ImageDisplayMode::Crop,
-            )
-        })();
-        match opened {
-            Ok(window) => self.crop_window = Some(window),
-            Err(error) => show_error(self.owner, "无法打开裁剪预览。", &error),
+        match gallery::Gallery::open(self.owner, &self.settings) {
+            Ok(window) => self.gallery_window = Some(window),
+            Err(error) => show_error(self.owner, "无法打开我的壁纸。", &error),
         }
     }
 
-    fn set_settings(&mut self, flags: usize) {
-        let startup_enabled = flags & (1 << 14) != 0;
-        let (candidate, effects) = settings_update::candidate(&self.settings, flags);
-        let image_active = self
-            .settings
-            .current_media
-            .as_ref()
-            .is_some_and(|item| item.kind == config::MediaKind::Image);
-        if effects.image_changed && image_active {
-            let path = PathBuf::from(&self.settings.current_media.as_ref().unwrap().path);
-            if let Err(error) = self.apply_candidate(path, candidate) {
-                show_error(self.owner, "图片设置应用失败；保留原壁纸。", &error);
-                return;
-            }
-        } else {
-            if effects.video_changed
-                && let Some(playback) = &self.playback
-            {
-                if let Err(error) =
-                    playback.configure(candidate.video.loop_playback, candidate.video.mute)
-                {
-                    let _ = playback
-                        .configure(self.settings.video.loop_playback, self.settings.video.mute);
-                    show_error(self.owner, "视频设置应用失败。", &error);
-                    return;
-                }
-            }
-            if effects.video_changed
-                && let Some(pending) = &mut self.pending_video
-            {
-                if let Err(error) = pending
-                    .playback
-                    .configure(candidate.video.loop_playback, candidate.video.mute)
-                {
-                    show_error(self.owner, "待播放视频设置应用失败。", &error);
-                    if let Some(playback) = &self.playback {
-                        let _ = playback
-                            .configure(self.settings.video.loop_playback, self.settings.video.mute);
+    fn gallery_feedback(&mut self, message: &str) {
+        if let Some(window) = &mut self.gallery_window {
+            window.feedback(message);
+        }
+    }
+
+    fn gallery_actions(&mut self) {
+        let Some(window) = &mut self.gallery_window else {
+            return;
+        };
+        let owner = window.hwnd();
+        for action in window.take_actions() {
+            use gallery::Action;
+            match action {
+                Action::Import => match choose_files(owner, false) {
+                    Ok(paths) => self.import_gallery_files(paths),
+                    Err(error) => self.gallery_feedback(&format!("无法打开文件选择器。{error}")),
+                },
+                Action::Drop(paths) => self.import_gallery_files(paths),
+                Action::Apply(selection) => {
+                    self.gallery_feedback("正在应用壁纸…");
+                    match self.apply_gallery_selection(selection) {
+                        Ok(true) => self.gallery_feedback("壁纸已应用。"),
+                        Ok(false) => self.gallery_feedback("正在加载视频壁纸…"),
+                        Err(error) => self.gallery_feedback(&format!("应用壁纸失败。{error}")),
                     }
-                    let _ = pending.playback.configure(
-                        pending.settings.video.loop_playback,
-                        pending.settings.video.mute,
-                    );
-                    return;
                 }
-                let target = pending.settings.video.target.clone();
-                pending.settings.video = candidate.video.clone();
-                pending.settings.video.target = target;
+                Action::Crop(selection) => {
+                    if let Err(error) = self.open_gallery_crop(selection) {
+                        self.gallery_feedback(&format!("无法调整裁剪。{error}"));
+                    }
+                }
+                Action::AddToSlideshow(path) => {
+                    let before = self.settings.slideshow.paths.len();
+                    slideshow::add_paths(
+                        &mut self.settings.slideshow,
+                        [path.to_string_lossy().into_owned()],
+                    );
+                    let added = self.settings.slideshow.paths.len() != before;
+                    if added {
+                        self.save_settings();
+                    }
+                    self.gallery_feedback(if added {
+                        "已加入轮播。"
+                    } else {
+                        "这张图片已在轮播中。"
+                    });
+                }
+                Action::RemoveRecent(path) => {
+                    self.settings.recent_media.retain(|item| {
+                        !Path::new(&item.path)
+                            .as_os_str()
+                            .eq_ignore_ascii_case(path.as_os_str())
+                    });
+                    self.save_settings();
+                }
+                Action::ClearRecent => {
+                    self.settings.recent_media.clear();
+                    self.save_settings();
+                }
+                Action::Settings => self.open_settings(),
+                Action::Slideshow => self.open_library(),
+                Action::Close => {
+                    self.crop_window = None;
+                    self.gallery_window = None;
+                    break;
+                }
             }
-            self.settings = candidate;
+        }
+    }
+
+    fn import_gallery_files(&mut self, paths: Vec<PathBuf>) {
+        if paths.is_empty() {
+            return;
+        }
+        let mut paths_to_import = Vec::new();
+        let mut skipped = 0;
+        for path in paths {
+            if !path.is_file() || !(is_video(&path) || slideshow::is_image(&path)) {
+                skipped += 1;
+                continue;
+            }
+            paths_to_import.push(path);
+        }
+        for path in paths_to_import.iter().rev() {
+            config::remember_recent(&mut self.settings, media_entry(path));
+        }
+        if !paths_to_import.is_empty() {
             self.save_settings();
-            self.update_or_pause();
-        }
-        match startup::set_enabled(startup_enabled) {
-            Ok(()) => {
-                self.settings.startup_enabled = startup_enabled;
-                self.save_settings();
+            if let Some(window) = &mut self.gallery_window {
+                window.refresh(&self.settings);
+                window.add_imports(paths_to_import);
             }
-            Err(error) => show_error(self.owner, "开机启动设置失败，本次会话仍可继续。", &error),
         }
+        if skipped != 0 {
+            self.gallery_feedback(&format!(
+                "已跳过 {skipped} 个不存在或不支持的文件。支持 JPG、PNG、BMP 和 MP4。"
+            ));
+        }
+    }
+
+    fn open_gallery_crop(&mut self, selection: gallery::Selection) -> Result<()> {
+        if let Some(window) = &self.crop_window {
+            window.show();
+            return Ok(());
+        }
+        if !slideshow::is_image(&selection.path) {
+            return Err(Error::new(E_INVALIDARG, "只有图片可以裁剪。"));
+        }
+        let connected = monitors::enumerate()?;
+        let monitor = if let Some(id) = selection.target.as_deref() {
+            image_assignment::selected(&connected, Some(id))?[0]
+        } else {
+            monitors::target(&connected, None).ok_or(E_FAIL)?
+        };
+        let owner = self
+            .gallery_window
+            .as_ref()
+            .map_or(self.owner, |window| window.hwnd());
+        self.crop_window = Some(crop::CropWindow::open(
+            owner,
+            self.owner,
+            &selection.path,
+            selection.crop,
+            selection.crop_lock,
+            COLORREF(unsafe { GetSysColor(COLOR_BACKGROUND) }),
+            crop::Target {
+                id: monitor.id.clone(),
+                size: monitor.size(),
+                name: monitor.name.clone(),
+                all_screens: selection.target.is_none(),
+            },
+        )?);
+        Ok(())
     }
 
     fn finish_crop(&mut self, outcome: usize, hwnd: HWND) {
-        if !self
-            .crop_window
-            .as_ref()
-            .is_some_and(|window| window.hwnd() == hwnd)
-        {
-            return;
-        }
-        if outcome == 0 {
-            self.crop_window = None;
-            return;
-        }
-        let selection = self
+        let Some(window) = self
             .crop_window
             .as_mut()
-            .and_then(|window| window.take_result());
-        let Some(selection) = selection else {
+            .filter(|window| window.hwnd() == hwnd)
+        else {
             return;
         };
-        let result = (|| {
-            if picture::source_identity(&selection.path)? != selection.source_id {
-                return Err(Error::new(E_FAIL, "源图已更改，请取消后重新打开裁剪。"));
-            }
-            let connected = monitors::enumerate()?;
-            let monitor = connected
-                .iter()
-                .find(|monitor| monitor.id == selection.target.id)
-                .ok_or_else(|| {
-                    Error::new(E_FAIL, "预览的显示器已断开，请取消并重新选择显示器。")
-                })?;
-            if monitor.size() != selection.target.size {
-                return Err(Error::new(
-                    E_FAIL,
-                    "显示器分辨率已改变，请根据更新后的预览重新确认。",
-                ));
-            }
-            self.apply_monitor_selection(selection, &connected)
-        })();
-        match result {
-            Ok(()) => self.crop_window = None,
-            Err(error) => show_error(hwnd, "裁剪应用失败；当前壁纸保持不变。", &error),
-        }
-    }
-
-    fn edit_monitor_image(&mut self, target: Option<String>, choose: bool) {
-        if let Some(window) = &self.crop_window {
-            window.show();
+        let selection = if outcome != 0 {
+            window.take_result()
+        } else {
+            None
+        };
+        self.crop_window = None;
+        let Some(selection) = selection else { return };
+        let result = picture::source_identity(&selection.path);
+        if result.as_ref().is_err() || result.ok().as_ref() != Some(&selection.source_id) {
+            self.gallery_feedback("源图片已更改，请重新打开裁剪。");
             return;
         }
-        let result = (|| {
-            let connected = monitors::enumerate()?;
-            if let Some(id) = target.as_deref() {
-                image_assignment::selected(&connected, Some(id))?;
-            }
-            let monitor = monitors::target(&connected, target.as_deref()).ok_or(E_FAIL)?;
-            let assignment = self
-                .settings
-                .monitor_assignments
-                .iter()
-                .find(|entry| entry.id == monitor.id);
-            let path = if choose {
-                let owner = self
-                    .library_window
-                    .as_ref()
-                    .map_or(self.owner, |window| window.hwnd());
-                let Some(path) = choose_file(owner)? else {
-                    return Ok(());
-                };
-                path
-            } else {
-                assignment
-                    .and_then(|entry| entry.media_path.as_ref())
-                    .cloned()
-                    .or_else(|| {
-                        self.settings
-                            .current_media
-                            .as_ref()
-                            .filter(|item| item.kind == config::MediaKind::Image)
-                            .map(|item| item.path.clone())
-                    })
-                    .map(PathBuf::from)
-                    .ok_or_else(|| {
-                        Error::new(
-                            E_INVALIDARG,
-                            "此屏幕尚无应用内的图片记录，请先为屏幕选择图片。",
-                        )
-                    })?
-            };
-            if !slideshow::is_image(&path) {
-                return Err(Error::new(E_INVALIDARG, "请选择 JPG、PNG 或 BMP 图片。"));
-            }
-            let image = if choose {
-                config::ImageSettings {
-                    mode: config::ImageDisplayMode::Fill,
-                    ..Default::default()
-                }
-            } else {
-                assignment
-                    .map(image_assignment::settings)
-                    .unwrap_or_else(|| self.settings.image.clone())
-            };
-            let initial = (image.crop_source_id.as_deref()
-                == Some(picture::source_identity(&path)?.as_str()))
-            .then_some(image.crop)
-            .flatten();
-            let preview = crop::CropWindow::open(
-                self.owner,
-                &path,
-                initial,
-                image.crop_lock_to_monitor,
-                COLORREF(unsafe { GetSysColor(COLOR_BACKGROUND) }),
-                crop::Target {
-                    id: monitor.id.clone(),
-                    size: monitor.size(),
-                    name: monitor.name.clone(),
-                    all_screens: target.is_none(),
-                },
-                image.mode,
-            )?;
-            self.crop_window = Some(preview);
-            Ok(())
-        })();
-        if let Err(error) = result {
-            show_error(self.owner, "无法预览显示器图片。", &error);
+        if let Some(window) = &mut self.gallery_window {
+            window.set_crop(
+                &selection.path,
+                selection.crop,
+                selection.lock_ratio,
+                (!selection.target.all_screens).then_some(selection.target.id.as_str()),
+            );
         }
     }
 
-    fn apply_monitor_selection(
+    fn apply_gallery_selection(&mut self, selection: gallery::Selection) -> Result<bool> {
+        let path = selection.path;
+        if !path.is_file() {
+            return Err(Error::new(E_INVALIDARG, "源文件已移动或删除，请重新选择。"));
+        }
+        if is_video(&path) {
+            let mut candidate = self.settings.clone();
+            candidate.video.target = selection
+                .target
+                .map_or(config::VideoTarget::All, config::VideoTarget::Monitor);
+            candidate.video.mute = selection.mute;
+            candidate.video.loop_playback = selection.looping;
+            self.apply_candidate(path, candidate)?;
+            if let Some(pending) = &mut self.pending_video {
+                pending.report_to_gallery = true;
+                return Ok(false);
+            }
+            return Ok(true);
+        }
+        if !slideshow::is_image(&path) {
+            return Err(Error::new(E_INVALIDARG, "请选择 JPG、PNG 或 BMP 图片。"));
+        }
+        let connected = monitors::enumerate()?;
+        let mut image = config::ImageSettings {
+            mode: selection.mode,
+            ..Default::default()
+        };
+        if image.mode == config::ImageDisplayMode::Crop {
+            image.crop = Some(selection.crop.unwrap_or(config::CropRect::FULL));
+            image.crop_source_id = Some(picture::source_identity(&path)?);
+            image.crop_monitor_id = selection.target.clone();
+            image.crop_lock_to_monitor = selection.crop_lock;
+        }
+        if selection.target.is_none() && image.mode != config::ImageDisplayMode::Crop {
+            let mut candidate = self.settings.clone();
+            candidate.image = image;
+            candidate.slideshow.running = false;
+            self.apply_candidate(path, candidate)?;
+        } else {
+            self.apply_monitor_image(&path, selection.target.as_deref(), image, &connected)?;
+        }
+        Ok(true)
+    }
+
+    fn apply_monitor_image(
         &mut self,
-        selection: crop::Selection,
+        path: &Path,
+        target: Option<&str>,
+        image: config::ImageSettings,
         connected: &[monitors::Monitor],
     ) -> Result<()> {
-        let target = if selection.target.all_screens {
-            None
-        } else {
-            Some(selection.target.id.as_str())
-        };
-        let image = config::ImageSettings {
-            mode: selection.mode,
-            crop: Some(selection.crop),
-            crop_source_id: Some(selection.source_id),
-            crop_monitor_id: Some(selection.target.id.clone()),
-            crop_lock_to_monitor: selection.lock_ratio,
-        };
         let locations = self
             .locations
             .as_ref()
             .ok_or_else(|| Error::new(E_FAIL, "用户缓存目录不可用，无法生成显示器图片。"))?;
         let mut candidate = self.settings.clone();
-        if !candidate.per_monitor_images {
-            candidate.monitor_assignments.clear();
-        }
+        image_assignment::begin_independent(&mut candidate, connected)?;
         image_assignment::assign(
             &mut candidate.monitor_assignments,
             connected,
             target,
-            &selection.path,
+            path,
             &image,
         )?;
         let mut outputs = Vec::new();
@@ -2125,8 +1884,11 @@ impl App {
         candidate.per_monitor_images = true;
         candidate.image = image;
         candidate.slideshow.running = false;
+        if target.is_none() {
+            candidate.main_image = Some(path.to_string_lossy().into_owned());
+        }
         self.settings = candidate;
-        self.record_media(&selection.path);
+        self.record_media(path);
         self.save_settings();
         Ok(())
     }
@@ -2141,10 +1903,17 @@ impl App {
         let mut outputs = Vec::new();
         let mut warnings = Vec::new();
         let fallback = candidate
-            .current_media
-            .as_ref()
-            .filter(|item| item.kind == config::MediaKind::Image && Path::new(&item.path).is_file())
-            .map(|item| item.path.clone());
+            .main_image
+            .as_deref()
+            .or_else(|| {
+                candidate
+                    .current_media
+                    .as_ref()
+                    .filter(|item| item.kind == config::MediaKind::Image)
+                    .map(|item| item.path.as_str())
+            })
+            .filter(|path| Path::new(path).is_file())
+            .map(str::to_owned);
         for monitor in &connected {
             let found = candidate
                 .monitor_assignments
@@ -2269,6 +2038,7 @@ impl App {
                 self.clear_picture_preview();
                 self.crop_window = None;
                 self.library_window = None;
+                self.gallery_window = None;
                 self.pending_video = None;
                 self.playback = None;
                 self.video_path = None;
@@ -2433,6 +2203,7 @@ impl App {
             });
         }
         candidate.per_monitor_images = false;
+        candidate.main_image = Some(path.to_string_lossy().into_owned());
         self.settings = candidate;
         self.record_media(&path);
         self.save_settings();
@@ -2473,6 +2244,17 @@ impl App {
         } else if preview.handoff_at.is_none() && system_picture_matches(&preview.path) {
             preview.handoff_at = Some(now + PICTURE_HANDOFF_GRACE);
         }
+    }
+}
+
+fn media_entry(path: &Path) -> config::MediaEntry {
+    config::MediaEntry {
+        path: path.to_string_lossy().into_owned(),
+        kind: if is_video(path) {
+            config::MediaKind::Video
+        } else {
+            config::MediaKind::Image
+        },
     }
 }
 
@@ -2575,6 +2357,7 @@ fn run() -> Result<()> {
         locations,
         crop_window: None,
         library_window: None,
+        gallery_window: None,
         slide_clock: slideshow::Clock::default(),
         random_seed: std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -2629,8 +2412,6 @@ fn run() -> Result<()> {
                 if let Err(error) = app.advance_slide() {
                     show_error(owner, "无法恢复轮播。", &error);
                 }
-            } else if first_run && interactive_choose {
-                app.change();
             } else {
                 if app.settings.current_media.is_some() {
                     let detail = Error::new(
@@ -2651,12 +2432,14 @@ fn run() -> Result<()> {
             "开机启动需要修复。",
             &Error::new(
                 E_FAIL,
-                "程序位置或启动快捷方式已改变。打开设置，保留勾选“登录 Windows 后自动启动”，点击应用即可修复。",
+                "程序位置或启动快捷方式已改变。打开设置，保留勾选“登录 Windows 后自动启动”，点击“保存设置”即可修复。",
             ),
         );
     }
     if open_settings {
         app.open_settings();
+    } else if interactive_choose {
+        app.open_gallery();
     }
     app.sync_slideshow();
     unsafe {
@@ -2684,7 +2467,14 @@ fn run() -> Result<()> {
                         .library_window
                         .as_ref()
                         .is_some_and(|window| IsDialogMessageW(window.hwnd(), &message).as_bool());
-                if !settings_handled && !crop_handled && !library_handled {
+                let gallery_handled = !settings_handled
+                    && !crop_handled
+                    && !library_handled
+                    && app
+                        .gallery_window
+                        .as_ref()
+                        .is_some_and(|window| IsDialogMessageW(window.hwnd(), &message).as_bool());
+                if !settings_handled && !crop_handled && !library_handled && !gallery_handled {
                     let _ = TranslateMessage(&message);
                     DispatchMessageW(&message);
                 }
@@ -2693,7 +2483,7 @@ fn run() -> Result<()> {
         let commands = FORWARDED.with(|queue| std::mem::take(&mut *queue.borrow_mut()));
         for command in commands {
             match command {
-                launch::Command::Choose => app.change(),
+                launch::Command::Choose => app.open_gallery(),
                 launch::Command::File(path) => app.apply_manual(path),
                 launch::Command::Settings => app.open_settings(),
             }
@@ -2706,6 +2496,8 @@ fn run() -> Result<()> {
                 point,
                 &app.settings,
             )?
+        } else if events.open_gallery {
+            Action::Gallery
         } else if events.choose {
             Action::Choose
         } else {
@@ -2716,6 +2508,7 @@ fn run() -> Result<()> {
             Action::Choose => app.change(),
             Action::Settings => app.open_settings(),
             Action::Library => app.open_library(),
+            Action::Gallery => app.open_gallery(),
             Action::Next => {
                 if let Err(error) = app.advance_slide() {
                     show_error(app.owner, "无法切换轮播图片。", &error);
@@ -2729,6 +2522,9 @@ fn run() -> Result<()> {
             Action::Toggle if app.video_path.is_some() => app.toggle_video(),
             _ => {}
         }
+        if events.gallery_action {
+            app.gallery_actions();
+        }
         if events.library_action {
             app.library_actions();
         }
@@ -2737,10 +2533,6 @@ fn run() -> Result<()> {
                 app.clean_cache();
             } else if flags & (1 << 16) != 0 {
                 app.reset_settings();
-            } else if flags & (1 << 13) != 0 {
-                app.open_library();
-            } else if flags & (1 << 10) != 0 {
-                app.begin_crop();
             } else {
                 app.set_settings(flags);
             }
@@ -2768,7 +2560,7 @@ fn run() -> Result<()> {
             }
         }
         if events.display_changed
-            && let Some(window) = &mut app.library_window
+            && let Some(window) = &mut app.gallery_window
         {
             window.refresh_monitors();
         }
@@ -2801,10 +2593,18 @@ fn run() -> Result<()> {
             app.rebuild_attempts = 0;
             app.rebuild_after = Instant::now() + Duration::from_millis(500);
             if let Some(pending) = app.pending_video.take() {
-                if let Err(error) =
-                    app.stage_video(pending.path, pending.settings, pending.restoring)
-                {
-                    show_error(owner, "视频显示布局更新失败，保留之前的壁纸。", &error);
+                match app.stage_video(pending.path, pending.settings, pending.restoring) {
+                    Ok(()) => {
+                        if let Some(next) = &mut app.pending_video {
+                            next.report_to_gallery = pending.report_to_gallery;
+                        }
+                    }
+                    Err(error) if pending.report_to_gallery => {
+                        app.gallery_feedback(&format!("视频显示布局更新失败。{error}"));
+                    }
+                    Err(error) => {
+                        show_error(owner, "视频显示布局更新失败，保留之前的壁纸。", &error);
+                    }
                 }
             }
         }
@@ -2841,13 +2641,8 @@ fn run() -> Result<()> {
         }
         let state = app.playback_state();
         tray.set_state(state);
-        if let Some(window) = current_settings_window() {
-            unsafe {
-                if let Ok(label) = GetDlgItem(Some(window), 205) {
-                    let text: Vec<u16> = state.text().encode_utf16().chain([0]).collect();
-                    let _ = SetWindowTextW(label, PCWSTR(text.as_ptr()));
-                }
-            }
+        if let Some(window) = &mut app.gallery_window {
+            window.refresh(&app.settings);
         }
     }
 }
@@ -2860,10 +2655,21 @@ fn main() {
 }
 
 fn choose_images(owner: HWND) -> Result<Vec<String>> {
+    Ok(choose_files(owner, true)?
+        .into_iter()
+        .map(|path| path.to_string_lossy().into_owned())
+        .collect())
+}
+
+fn choose_files(owner: HWND, images_only: bool) -> Result<Vec<PathBuf>> {
     unsafe {
         let dialog: IFileOpenDialog =
             CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
-        dialog.SetTitle(w!("选择轮播图片（可多选）"))?;
+        dialog.SetTitle(if images_only {
+            w!("选择轮播图片")
+        } else {
+            w!("导入壁纸")
+        })?;
         dialog.SetOptions(
             dialog.GetOptions()?
                 | FOS_ALLOWMULTISELECT
@@ -2872,8 +2678,16 @@ fn choose_images(owner: HWND) -> Result<Vec<String>> {
                 | FOS_PATHMUSTEXIST,
         )?;
         dialog.SetFileTypes(&[COMDLG_FILTERSPEC {
-            pszName: w!("图片"),
-            pszSpec: w!("*.jpg;*.jpeg;*.png;*.bmp"),
+            pszName: if images_only {
+                w!("图片")
+            } else {
+                w!("壁纸文件")
+            },
+            pszSpec: if images_only {
+                w!("*.jpg;*.jpeg;*.png;*.bmp")
+            } else {
+                w!("*.jpg;*.jpeg;*.png;*.bmp;*.mp4")
+            },
         }])?;
         match dialog.Show(Some(owner)) {
             Err(error) if error.code() == HRESULT::from_win32(ERROR_CANCELLED.0) => {
@@ -2886,7 +2700,7 @@ fn choose_images(owner: HWND) -> Result<Vec<String>> {
         for index in 0..items.GetCount()? {
             let item = items.GetItemAt(index)?;
             let path = item.GetDisplayName(SIGDN_FILESYSPATH)?;
-            let text = String::from_utf16_lossy(path.as_wide());
+            let text = PathBuf::from(OsString::from_wide(path.as_wide()));
             CoTaskMemFree(Some(path.0.cast()));
             paths.push(text);
         }

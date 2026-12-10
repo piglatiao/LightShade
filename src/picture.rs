@@ -36,6 +36,35 @@ pub struct Picture {
     background: COLORREF,
 }
 impl Picture {
+    /// A tightly packed, top-down BGRX preview whose normalized coordinates match the source.
+    pub(crate) fn from_preview_pixels(
+        pixels: Vec<u8>,
+        size: (u32, u32),
+        source_size: (u32, u32),
+        background: COLORREF,
+    ) -> Result<Self> {
+        if pixels.len() != checked_bytes(size)? as usize {
+            return Err(E_INVALIDARG.into());
+        }
+        check_source_size(source_size.0, source_size.1)?;
+        let (width, height) = (size.0 as i32, size.1 as i32);
+        Ok(Self {
+            pixels,
+            info: bitmap_info(width, height),
+            screen: RECT {
+                right: width,
+                bottom: height,
+                ..Default::default()
+            },
+            destination: WICRect {
+                Width: width,
+                Height: height,
+                ..Default::default()
+            },
+            source_size,
+            background,
+        })
+    }
     pub fn load(
         path: &Path,
         size: (u32, u32),
@@ -145,18 +174,7 @@ impl Picture {
             composite_background(&mut pixels, background);
             Ok(Self {
                 pixels,
-                info: BITMAPINFO {
-                    bmiHeader: BITMAPINFOHEADER {
-                        biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                        biWidth: destination.Width,
-                        biHeight: -destination.Height,
-                        biPlanes: 1,
-                        biBitCount: 32,
-                        biCompression: BI_RGB.0,
-                        ..Default::default()
-                    },
-                    ..Default::default()
-                },
+                info: bitmap_info(destination.Width, destination.Height),
                 screen,
                 destination,
                 source_size,
@@ -166,6 +184,10 @@ impl Picture {
     }
     pub fn source_size(&self) -> (u32, u32) {
         self.source_size
+    }
+    #[cfg(test)]
+    pub(crate) fn preview_pixels(&self) -> &[u8] {
+        &self.pixels
     }
     pub fn paint(&self, dc: HDC) {
         let rect = self.destination;
@@ -251,7 +273,7 @@ impl Picture {
             SetStretchBltMode(dc, STRETCH_BLT_MODE(old));
         }
     }
-    fn write_png(&self, path: &Path) -> Result<()> {
+    pub(crate) fn write_png(&self, path: &Path) -> Result<()> {
         unsafe {
             let factory: IWICImagingFactory =
                 CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
@@ -291,6 +313,21 @@ impl Picture {
             frame.Commit()?;
             encoder.Commit()
         }
+    }
+}
+
+fn bitmap_info(width: i32, height: i32) -> BITMAPINFO {
+    BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: width,
+            biHeight: -height,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
     }
 }
 

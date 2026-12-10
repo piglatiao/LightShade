@@ -304,6 +304,15 @@ mod tests {
             writer.Finalize().unwrap();
         }
         validate(&video).unwrap();
+        let thumbnail = crate::thumbnail::video_frame(&video).unwrap();
+        assert_eq!(thumbnail.source_size(), (64, 64));
+        let frame_pixels = thumbnail.preview_pixels();
+        assert!(frame_pixels.chunks_exact(4).all(|pixel| {
+            pixel[0..3]
+                .iter()
+                .all(|&channel| (60..=100).contains(&channel))
+                && pixel[3] == 255
+        }));
         assert!(
             validate(&root.join("missing.mp4"))
                 .unwrap_err()

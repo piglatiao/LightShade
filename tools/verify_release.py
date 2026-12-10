@@ -3,7 +3,7 @@ from __future__ import annotations
 import argparse
 import struct
 from pathlib import Path
-from embed_exe_icon import resource_location, verify_embedded_icon
+from embed_exe_icon import resource_location, verify_embedded_icon, verify_embedded_manifest
 
 # System DLLs used by this application; reject accidental compiler/external GUI runtimes.
 SYSTEM_DLLS = {
@@ -60,6 +60,7 @@ def imports(data: bytes) -> list[str]:
 def verify(path: Path, icon: Path) -> list[str]:
     data = path.read_bytes()
     verify_embedded_icon(data, icon)
+    verify_embedded_manifest(data)
     names = imports(data)
     if not names:
         raise ValueError('No DLL imports found.')
