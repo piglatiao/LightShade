@@ -290,7 +290,18 @@ impl Gallery {
         self.hwnd
     }
 
-    pub fn show(&self) {
+    fn is_alive(&self) -> bool {
+        unsafe {
+            IsWindow(Some(self.hwnd)).as_bool()
+                && GetWindowLongPtrW(self.hwnd, GWLP_USERDATA)
+                    == std::ptr::from_ref(&*self.state) as isize
+        }
+    }
+
+    pub fn show(&self) -> bool {
+        if !self.is_alive() {
+            return false;
+        }
         unsafe {
             let _ = ShowWindow(
                 self.hwnd,
@@ -302,6 +313,7 @@ impl Gallery {
             );
             let _ = SetForegroundWindow(self.hwnd);
         }
+        true
     }
 
     pub fn take_actions(&mut self) -> Vec<Action> {
@@ -390,6 +402,9 @@ impl Gallery {
 
 impl Drop for Gallery {
     fn drop(&mut self) {
+        if !self.is_alive() {
+            return;
+        }
         unsafe {
             SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
             DragAcceptFiles(self.hwnd, false);
@@ -1880,7 +1895,12 @@ unsafe extern "system" fn window_proc(
             SetBkColor(dc, PANEL);
             return LRESULT(GetSysColorBrush(COLOR_WINDOW).0 as isize);
         },
-        _ => return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+        _ => {
+            // Default handling can synchronously dispatch WM_CLOSE (e.g. SC_CLOSE).
+            // Let that nested message borrow the state and notify the owner.
+            drop(state);
+            return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+        }
     }
     LRESULT(0)
 }
@@ -2047,6 +2067,83 @@ mod tests {
             let image = Picture::load(&path, (640, 480), DWPOS_FIT, COLORREF(0)).unwrap();
             state.thumbnails.insert(path, Some(image));
         }
+    }
+
+    #[test]
+    fn caption_close_allows_reopening_and_stale_handles_are_rejected() {
+        crate::test_support::on_private_desktop(|| unsafe {
+            let instance = GetModuleHandleW(None).unwrap();
+            let class = w!("LightShade.Test.GalleryClose");
+            assert_ne!(
+                RegisterClassW(&WNDCLASSW {
+                    lpfnWndProc: Some(window_proc),
+                    hInstance: instance.into(),
+                    lpszClassName: class,
+                    ..Default::default()
+                }),
+                0
+            );
+            let new_gallery = || {
+                let hwnd = CreateWindowExW(
+                    WS_EX_TOOLWINDOW,
+                    class,
+                    w!("Gallery close regression"),
+                    WS_OVERLAPPEDWINDOW,
+                    0,
+                    0,
+                    1040,
+                    672,
+                    None,
+                    None,
+                    Some(instance.into()),
+                    None,
+                )
+                .unwrap();
+                let gallery = Gallery {
+                    hwnd,
+                    state: Box::new(RefCell::new(state(96))),
+                };
+                SetWindowLongPtrW(
+                    hwnd,
+                    GWLP_USERDATA,
+                    std::ptr::from_ref(&*gallery.state) as isize,
+                );
+                assert!(!IsWindowVisible(hwnd).as_bool());
+                gallery
+            };
+            for message in [WM_SYSCOMMAND, WM_CLOSE, WM_SYSCOMMAND] {
+                let mut gallery = new_gallery();
+                let hwnd = gallery.hwnd;
+                SendMessageW(
+                    hwnd,
+                    message,
+                    Some(WPARAM(SC_CLOSE as usize)),
+                    Some(LPARAM(0)),
+                );
+                assert!(
+                    gallery.is_alive(),
+                    "caption close bypassed owner cleanup and left a stale gallery handle"
+                );
+                assert!(matches!(gallery.take_actions().as_slice(), [Action::Close]));
+                drop(gallery);
+                assert!(!IsWindow(Some(hwnd)).as_bool());
+            }
+
+            let mut stale = new_gallery();
+            DestroyWindow(stale.hwnd).unwrap();
+            assert!(!stale.show());
+            let replacement = new_gallery();
+            // Model Windows reusing the old numeric handle for a different window.
+            stale.hwnd = replacement.hwnd;
+            assert!(!stale.show());
+            drop(stale);
+            assert!(
+                replacement.is_alive(),
+                "stale owner destroyed the replacement"
+            );
+            drop(replacement);
+            UnregisterClassW(class, Some(instance.into())).unwrap();
+        });
     }
 
     #[test]

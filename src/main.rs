@@ -15,6 +15,8 @@ mod playback_state;
 mod settings_update;
 mod slideshow;
 mod startup;
+#[cfg(test)]
+mod test_support;
 mod thumbnail;
 mod video;
 mod video_events;
@@ -1616,10 +1618,14 @@ impl App {
     }
 
     fn open_gallery(&mut self) {
-        if let Some(window) = &self.gallery_window {
-            window.show();
+        if self
+            .gallery_window
+            .as_ref()
+            .is_some_and(|window| window.show())
+        {
             return;
         }
+        self.gallery_window = None;
         match gallery::Gallery::open(self.owner, &self.settings) {
             Ok(window) => self.gallery_window = Some(window),
             Err(error) => show_error(self.owner, "无法打开我的壁纸。", &error),
