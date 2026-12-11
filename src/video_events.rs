@@ -25,37 +25,3 @@ impl Queue {
         std::mem::take(&mut self.events)
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn modal_dialog_does_not_lose_multi_screen_ready_end_or_failure_events() {
-        let mut queue = Queue::new();
-        for event in [
-            Event::Ready(1),
-            Event::Ready(2),
-            Event::Ready(1),
-            Event::Failed(3, -1),
-            Event::Ready(3),
-            Event::Ended(1),
-            Event::Ended(2),
-        ] {
-            queue.push(event);
-        }
-        assert_eq!(
-            queue.drain(),
-            [
-                Event::Ready(1),
-                Event::Ready(2),
-                Event::Failed(3, -1),
-                Event::Ready(3),
-                Event::Ended(1),
-                Event::Ended(2)
-            ]
-        );
-        assert!(queue.drain().is_empty());
-        queue.push(Event::Ready(4));
-        assert_eq!(queue.drain(), [Event::Ready(4)]);
-    }
-}

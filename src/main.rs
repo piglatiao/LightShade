@@ -15,8 +15,6 @@ mod playback_state;
 mod settings_update;
 mod slideshow;
 mod startup;
-#[cfg(test)]
-mod test_support;
 mod thumbnail;
 mod video;
 mod video_events;

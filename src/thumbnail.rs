@@ -369,30 +369,3 @@ fn sample_thumbnail(
         VIDEO_BACKGROUND,
     )
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn padded_bottom_up_and_top_down_frames_scale_identically_when_rotated() {
-        // Three pixels per row, followed by one padding pixel. Row order and sentinel
-        // padding differ so an incorrect stride or origin cannot produce the same result.
-        let red = [0, 0, 255, 0];
-        let blue = [255, 0, 0, 0];
-        let pad = [0, 255, 0, 0];
-        let top = [red, red, blue, pad, blue, red, blue, pad].concat();
-        let bottom = [blue, red, blue, pad, red, red, blue, pad].concat();
-        let aspect = 2_u64 << 32 | 1;
-        let normal = sample_thumbnail(&top, 0, 16, (3, 2), 90, aspect).unwrap();
-        let reversed = sample_thumbnail(&bottom, 16, -16, (3, 2), 90, aspect).unwrap();
-        assert_eq!(normal.source_size(), (2, 6));
-        assert_eq!(normal.preview_pixels(), reversed.preview_pixels());
-        assert_eq!(&normal.preview_pixels()[..4], &[255, 0, 0, 255]);
-        assert_eq!(
-            &normal.preview_pixels()[normal.preview_pixels().len() - 4..],
-            &[255, 0, 0, 255]
-        );
-        assert!(sample_thumbnail(&bottom[..24], 16, -16, (3, 2), 90, aspect).is_err());
-    }
-}

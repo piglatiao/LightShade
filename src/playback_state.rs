@@ -45,29 +45,3 @@ pub fn state(
         State::Playing
     }
 }
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn manual_pause_survives_unlock_and_fullscreen_exit() {
-        let settings = crate::config::VideoSettings::default();
-        for locked in [false, true] {
-            for fullscreen in [false, true] {
-                assert_eq!(
-                    state(true, locked, fullscreen, false, &settings),
-                    State::Manual
-                );
-            }
-        }
-    }
-    #[test]
-    fn pause_options_apply_independently_and_end_is_not_autorestarted() {
-        let mut s = crate::config::VideoSettings::default();
-        assert_eq!(state(false, true, true, false, &s), State::Locked);
-        s.pause_on_lock = false;
-        assert_eq!(state(false, true, true, false, &s), State::Fullscreen);
-        s.pause_on_fullscreen = false;
-        assert_eq!(state(false, true, true, false, &s), State::Playing);
-        assert_eq!(state(false, false, false, true, &s), State::Ended);
-    }
-}

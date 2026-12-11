@@ -1,1 +1,0 @@
-Fixtures are generated solid-color images (no user media). two-colors: 32×16, red left / blue right. rotated.jpg has EXIF orientation 6. transparent.png: 8×8, half-transparent red with a transparent top-left pixel.

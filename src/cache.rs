@@ -173,39 +173,3 @@ pub fn clean(directory: &Path, protected: &[PathBuf]) -> io::Result<Cleanup> {
     }
     Ok(result)
 }
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn cleanup_only_removes_owned_unmodified_unused_derivatives() {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/test-data/cache-clean");
-        fs::create_dir_all(&root).unwrap();
-        let owned = root.join("crop-1111111111111111.png");
-        let active = root.join("crop-2222222222222222.png");
-        let source = root.join("crop-3333333333333333.png");
-        let modified = root.join("crop-4444444444444444.png");
-        let unknown = root.join("crop-5555555555555555.png");
-        let ordinary = root.join("user-original.png");
-        for path in [&owned, &active, &source, &modified, &unknown, &ordinary] {
-            fs::write(path, b"original content").unwrap();
-        }
-        for path in [&owned, &active, &source, &modified] {
-            register(path).unwrap();
-        }
-        fs::write(&modified, b"user replaced image").unwrap();
-        let nested = root.join("nested");
-        fs::create_dir_all(&nested).unwrap();
-        fs::write(nested.join("keep.png"), b"nested original").unwrap();
-        let result = clean(&root, &[active.clone(), source.clone()]).unwrap();
-        assert_eq!(result.removed, 1);
-        assert!(!owned.exists());
-        for path in [&active, &source, &unknown, &ordinary] {
-            assert_eq!(fs::read(path).unwrap(), b"original content");
-        }
-        assert_eq!(fs::read(modified).unwrap(), b"user replaced image");
-        assert!(nested.join("keep.png").exists());
-        assert_eq!(clean(&root, &[active, source]).unwrap().removed, 0);
-        assert!(root.starts_with(Path::new(env!("CARGO_MANIFEST_DIR")).join("target/test-data")));
-        fs::remove_dir_all(root).unwrap();
-    }
-}

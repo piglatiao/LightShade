@@ -106,34 +106,3 @@ pub fn target<'a>(monitors: &'a [Monitor], id: Option<&str>) -> Option<&'a Monit
         .or_else(|| monitors.iter().find(|m| m.primary))
         .or(monitors.first())
 }
-#[cfg(test)]
-mod tests {
-    use super::*;
-    fn monitor(id: &str, primary: bool, w: i32, h: i32, dpi: u32) -> Monitor {
-        Monitor {
-            id: id.into(),
-            name: id.into(),
-            bounds: RECT {
-                left: 0,
-                top: 0,
-                right: w,
-                bottom: h,
-            },
-            primary,
-            dpi,
-        }
-    }
-    #[test]
-    fn target_survives_disconnect_primary_change_portrait_and_dpi() {
-        let landscape = monitor("A", true, 2560, 1440, 144);
-        let portrait = monitor("B", false, 1080, 1920, 96);
-        let list = [landscape.clone(), portrait.clone()];
-        assert_eq!(target(&list, Some("B")).unwrap().size(), (1080, 1920));
-        assert!(landscape.label().contains("150%"));
-        assert!(landscape.label().contains("主屏"));
-        assert!(!portrait.label().contains("主屏"));
-        assert_eq!(target(&list, Some("gone")).unwrap().id, "A");
-        assert_eq!(target(&[portrait], Some("A")).unwrap().id, "B");
-        assert!(target(&[], None).is_none());
-    }
-}

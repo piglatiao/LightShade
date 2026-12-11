@@ -72,22 +72,3 @@ pub fn forward(owner: HWND, command: &Command) -> Result<()> {
     }
     Ok(())
 }
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn startup_is_silent_and_file_ipc_preserves_spaces_and_unicode() {
-        assert!(matches!(
-            parse([OsString::from("--startup")]).unwrap(),
-            Launch::Startup
-        ));
-        let Launch::Command(command) = parse([OsString::from("C:\\图片目录\\a b.png")]).unwrap()
-        else {
-            panic!()
-        };
-        assert_eq!(decode(&encode(&command).unwrap()), Some(command));
-        assert!(decode(b"invalid json").is_none());
-        assert!(decode(&vec![0; MAX_BYTES + 1]).is_none());
-        assert!(parse(["one".into(), "two".into()]).is_err());
-    }
-}

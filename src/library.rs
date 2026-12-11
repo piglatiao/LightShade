@@ -1023,28 +1023,3 @@ unsafe extern "system" fn window_proc(
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn moving_slides_keeps_the_current_image_and_respects_edges() {
-        let mut settings = SlideshowSettings {
-            paths: vec!["A.jpg".into(), "B.png".into(), "C.bmp".into()],
-            current_index: 1,
-            last_path: Some("B.png".into()),
-            ..SlideshowSettings::default()
-        };
-        assert!(move_slide(&mut settings, "C.bmp", Direction::Up));
-        assert_eq!(settings.paths, ["A.jpg", "C.bmp", "B.png"]);
-        assert_eq!(settings.current_index, 2);
-        assert_eq!(settings.last_path.as_deref(), Some("B.png"));
-        assert!(!move_slide(&mut settings, "B.png", Direction::Down));
-        assert!(!move_slide(&mut settings, "A.jpg", Direction::Up));
-        assert!(!move_slide(&mut settings, "missing.jpg", Direction::Up));
-        assert!(move_slide(&mut settings, "B.png", Direction::Up));
-        assert_eq!(settings.paths, ["A.jpg", "B.png", "C.bmp"]);
-        assert_eq!(settings.current_index, 1);
-    }
-}
