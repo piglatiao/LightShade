@@ -1,9 +1,12 @@
-"""Verify PE release architecture, GUI subsystem, imports and embedded icon without running it."""
+"""Verify release integrity label, PE size, architecture, GUI subsystem, imports and resources without running it."""
 from __future__ import annotations
 import argparse
 import struct
 from pathlib import Path
+from windows_integrity import verify_file_integrity
 from embed_exe_icon import resource_location, verify_embedded_icon, verify_embedded_manifest
+
+DEFAULT_MAX_SIZE = 882_688
 
 # System DLLs used by this application; reject accidental compiler/external GUI runtimes.
 SYSTEM_DLLS = {
@@ -57,8 +60,13 @@ def imports(data: bytes) -> list[str]:
         names.append(chars.decode('ascii').lower())
     raise ValueError('Missing import descriptor terminator.')
 
-def verify(path: Path, icon: Path) -> list[str]:
+def verify(path: Path, icon: Path, max_size: int = DEFAULT_MAX_SIZE) -> list[str]:
+    if max_size <= 0:
+        raise ValueError("Maximum release size must be a positive byte count.")
+    verify_file_integrity(path)
     data = path.read_bytes()
+    if len(data) > max_size:
+        raise ValueError(f"Release size {len(data)} bytes exceeds the maximum {max_size} bytes.")
     verify_embedded_icon(data, icon)
     verify_embedded_manifest(data)
     names = imports(data)
@@ -73,8 +81,14 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('executable', type=Path)
     parser.add_argument('--icon', type=Path, default=Path('assets/lightshade.ico'))
+    parser.add_argument(
+        '--max-size', type=int, default=DEFAULT_MAX_SIZE, metavar='BYTES',
+        help=f'maximum final executable size in bytes (default: {DEFAULT_MAX_SIZE})',
+    )
     args = parser.parse_args()
-    names = verify(args.executable, args.icon)
+    if args.max_size <= 0:
+        parser.error('--max-size must be a positive byte count')
+    names = verify(args.executable, args.icon, args.max_size)
     print(f'Verified standalone x64 GUI release: {args.executable} ({args.executable.stat().st_size} bytes)')
     print('Windows DLL imports: ' + ', '.join(names))
 

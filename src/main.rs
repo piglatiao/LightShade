@@ -5,20 +5,30 @@ mod config;
 mod crop;
 mod crop_geometry;
 mod desktop;
+mod folder;
 mod gallery;
+mod gallery_actions;
 mod image_assignment;
 mod launch;
 mod library;
+mod media_status;
+mod media_surface;
+mod media_viewer;
 mod monitors;
 mod picture;
 mod playback_state;
+mod rotation;
+mod rotation_app;
 mod settings_update;
 mod slideshow;
 mod startup;
 mod thumbnail;
+mod thumbs;
 mod video;
 mod video_events;
 mod video_group;
+mod video_registry;
+mod volume_slider;
 mod wallpaper;
 
 use std::cell::Cell;
@@ -30,7 +40,6 @@ use std::time::{Duration, Instant};
 use desktop::DesktopWindow;
 use picture::Picture;
 use video::{VIDEO_ENDED, VIDEO_ERROR, VIDEO_READY};
-use video_group::Playback;
 use windows::Win32::{
     Foundation::*,
     Graphics::{
@@ -77,6 +86,7 @@ const CROP_COMPLETE_MESSAGE: u32 = WM_APP + 5;
 const LIBRARY_MESSAGE: u32 = WM_APP + 6;
 const GALLERY_MESSAGE: u32 = WM_APP + 7;
 const THUMBNAIL_MESSAGE: u32 = WM_APP + 8;
+const FOLDER_SCAN_MESSAGE: u32 = WM_APP + 9;
 const SLIDESHOW_TIMER: usize = 3;
 const TRAY_KEY_SELECT: u32 = NIN_SELECT | 1;
 const TRAY_ICON_ID: u32 = 1;
@@ -126,6 +136,7 @@ thread_local! {
     static FORWARDED: std::cell::RefCell<Vec<launch::Command>> = const { std::cell::RefCell::new(Vec::new()) };
     static PENDING: Cell<Pending> = const { Cell::new(Pending::EMPTY) };
     static LOCKED: Cell<bool> = const { Cell::new(false) };
+    static SUSPENDED: Cell<bool> = const { Cell::new(false) };
     static OWNER: Cell<HWND> = const { Cell::new(HWND(std::ptr::null_mut())) };
     static TASKBAR_CREATED: Cell<u32> = const { Cell::new(0) };
     static TRAY_MENU_BLOCKED: Cell<bool> = const { Cell::new(false) };
@@ -216,12 +227,17 @@ extern "system" fn owner_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPAR
                 .push(video_events::Event::Ended(wparam.0))
         }),
         WM_DISPLAYCHANGE => pending(|events| events.display_changed = true),
+        WM_POWERBROADCAST if wparam.0 as u32 == PBT_APMSUSPEND => {
+            SUSPENDED.set(true);
+            pending(|events| events.refresh = true);
+        }
         WM_POWERBROADCAST
             if matches!(
                 wparam.0 as u32,
                 PBT_APMRESUMEAUTOMATIC | PBT_APMRESUMESUSPEND | PBT_APMRESUMECRITICAL
             ) =>
         {
+            SUSPENDED.set(false);
             pending(|events| {
                 events.display_changed = true;
                 events.refresh = true;
@@ -1148,13 +1164,32 @@ fn full_screen(owner: HWND) -> bool {
     }
 }
 
-struct PendingVideo {
-    playback: Playback,
-    path: PathBuf,
-    settings: config::Settings,
-    started: Instant,
-    restoring: bool,
-    report_to_gallery: bool,
+fn full_screen_monitor(owner: HWND, id: &str, connected: &[monitors::Monitor]) -> bool {
+    if !full_screen(owner) {
+        return false;
+    }
+    let Some(monitor) = connected.iter().find(|m| m.id == id) else {
+        return false;
+    };
+    unsafe {
+        let foreground = GetForegroundWindow();
+        let mut rect = RECT::default();
+        if DwmGetWindowAttribute(
+            foreground,
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            (&mut rect as *mut RECT).cast(),
+            size_of::<RECT>() as u32,
+        )
+        .is_err()
+            && GetWindowRect(foreground, &mut rect).is_err()
+        {
+            return false;
+        }
+        rect.left <= monitor.bounds.left
+            && rect.top <= monitor.bounds.top
+            && rect.right >= monitor.bounds.right
+            && rect.bottom >= monitor.bounds.bottom
+    }
 }
 
 struct PicturePreview {
@@ -1164,6 +1199,13 @@ struct PicturePreview {
     expires_at: Instant,
 }
 
+struct GalleryImport {
+    paths: Vec<PathBuf>,
+    skipped: u32,
+    truncated: bool,
+    errors: Vec<String>,
+}
+
 struct App {
     owner: HWND,
     settings: config::Settings,
@@ -1171,39 +1213,22 @@ struct App {
     crop_window: Option<crop::CropWindow>,
     library_window: Option<library::Window>,
     gallery_window: Option<gallery::Gallery>,
-    slide_clock: slideshow::Clock,
-    random_seed: u64,
-    video_path: Option<PathBuf>,
-    playback: Option<Playback>,
-    pending_video: Option<PendingVideo>,
-    playback_fault: bool,
-    needs_video_rebuild: bool,
-    rebuild_attempts: u8,
-    rebuild_after: Instant,
+    gallery_import: Option<std::sync::mpsc::Receiver<GalleryImport>>,
+    rotation: rotation::RotationEngine,
+    rotation_start: std::collections::HashSet<rotation::RotationTarget>,
+    save_deferred: Cell<bool>,
+    save_pending: Cell<bool>,
+    videos: video_registry::VideoRegistry,
     picture_preview: Option<PicturePreview>,
     notifications: Option<Notifications>,
-    paused: bool,
 }
 
 impl App {
     fn playback_state(&self) -> playback_state::State {
-        use playback_state::State;
-        if self.pending_video.is_some() {
-            return State::Loading;
-        }
-        if self.video_path.is_none() {
-            return State::Inactive;
-        }
-        if self.playback_fault {
-            return State::Failed;
-        }
-        playback_state::state(
-            self.paused,
-            LOCKED.get(),
-            full_screen(self.owner),
-            self.playback.as_ref().is_some_and(|p| p.ended),
-            &self.settings.video,
-        )
+        let connected = monitors::enumerate().unwrap_or_default();
+        self.videos.state(LOCKED.get(), |id| {
+            full_screen_monitor(self.owner, id, &connected)
+        })
     }
 
     fn stage_video(
@@ -1212,186 +1237,187 @@ impl App {
         candidate: config::Settings,
         restoring: bool,
     ) -> Result<()> {
-        video::validate(&path)?;
         let connected = monitors::enumerate()?;
-        let (playback, fallback) =
-            Playback::new(self.owner, &path, &candidate.video, &connected, restoring)?;
         if unsafe { SetTimer(Some(self.owner), VIDEO_TIMER, 1000, None) } == 0 {
             return Err(Error::from_thread());
         }
-        self.pending_video = Some(PendingVideo {
-            playback,
-            path,
-            settings: candidate,
-            started: Instant::now(),
-            restoring,
-            report_to_gallery: false,
-        });
+        let result = self
+            .videos
+            .stage(self.owner, path, candidate.video, &connected, restoring);
+        match result {
+            Ok(Some(commit)) => self.commit_video(commit),
+            Ok(None) => {}
+            Err(error) => {
+                let _ = self
+                    .videos
+                    .audio(&connected, self.settings.video.audio_monitor.as_deref());
+                return Err(error);
+            }
+        }
         self.notifications
             .get_or_insert_with(|| Notifications::new(self.owner));
-        if fallback {
-            show_error(
-                self.owner,
-                "视频显示器已断开，已回退到主屏。",
-                &Error::new(E_FAIL, "原显示器设置已保留，重新连接后可自动恢复。"),
-            );
-        }
+        self.update_or_pause();
         Ok(())
     }
 
-    fn update_playback(&mut self) -> Result<()> {
-        if self.playback_fault {
-            return Ok(());
-        }
-        let Some(path) = self.video_path.clone() else {
-            return Ok(());
-        };
-        let should_pause = playback_state::state(
-            self.paused,
-            LOCKED.get(),
-            full_screen(self.owner),
-            self.playback.as_ref().is_some_and(|p| p.ended),
-            &self.settings.video,
-        )
-        .should_pause();
-        if let Some(playback) = &mut self.playback
-            && playback.alive()
-            && !self.needs_video_rebuild
-        {
-            if playback.ready && playback.paused != should_pause {
-                playback.set_paused(should_pause)?;
-                playback.paused = should_pause;
+    fn commit_video(&mut self, commit: video_registry::Commit) {
+        if !commit.restoring {
+            self.clear_picture_preview();
+            // Seed image assignments before promoting this desktop to mixed media.
+            if let Ok(connected) = monitors::enumerate() {
+                let _ = image_assignment::begin_independent(&mut self.settings, &connected);
             }
-            return Ok(());
+            self.settings.per_monitor_images = true;
+            self.settings.video = commit.settings.clone();
+            for id in &commit.monitors {
+                let index = self
+                    .settings
+                    .monitor_assignments
+                    .iter()
+                    .position(|e| &e.id == id);
+                if index.is_none() {
+                    self.settings
+                        .monitor_assignments
+                        .push(config::MonitorAssignment {
+                            id: id.clone(),
+                            media_path: None,
+                            mode: Default::default(),
+                            crop: None,
+                            crop_lock_to_monitor: true,
+                            source_id: None,
+                            rotation: None,
+                            video: None,
+                        });
+                }
+                let entry = self
+                    .settings
+                    .monitor_assignments
+                    .iter_mut()
+                    .find(|e| &e.id == id)
+                    .unwrap();
+                entry.media_path = Some(commit.path.to_string_lossy().into_owned());
+                let mut video = commit.settings.clone();
+                video.target = config::VideoTarget::Monitor(id.clone());
+                entry.video = Some(video);
+                entry.source_id = None;
+                entry.crop = None;
+                if let Some(rotation) = &mut entry.rotation {
+                    rotation.running = false;
+                }
+            }
+            match &commit.settings.target {
+                config::VideoTarget::All => rotation_app::pause_manual(&mut self.settings, None),
+                config::VideoTarget::Monitor(id) => {
+                    rotation_app::pause_manual(&mut self.settings, Some(id))
+                }
+                config::VideoTarget::Primary => {
+                    for id in &commit.monitors {
+                        rotation_app::pause_manual(&mut self.settings, Some(id));
+                    }
+                }
+            }
+            self.record_media(&commit.path);
+            self.save_settings();
         }
-        if !self.playback_fault
-            && self.pending_video.is_none()
-            && Instant::now() >= self.rebuild_after
-        {
-            self.stage_video(path, self.settings.clone(), true)?;
-            self.needs_video_rebuild = false;
-            self.rebuild_attempts = 0;
+        if commit.report {
+            self.gallery_feedback("视频壁纸已应用。");
         }
-        Ok(())
     }
 
     fn update_or_pause(&mut self) {
-        if let Err(error) = self.update_playback() {
-            if self.needs_video_rebuild && self.rebuild_attempts < 5 {
-                self.rebuild_attempts += 1;
-                self.rebuild_after = Instant::now() + Duration::from_secs(2);
-                return;
-            }
-            self.playback_fault = true;
-            show_error(self.owner, "视频壁纸恢复失败。", &error);
+        let Ok(connected) = monitors::enumerate() else {
+            return;
+        };
+        let errors = self
+            .videos
+            .tick(self.owner, &connected, LOCKED.get(), |id| {
+                full_screen_monitor(self.owner, id, &connected)
+            });
+        for error in errors {
+            show_error(
+                self.owner,
+                "一台显示器的视频恢复失败，其他显示器保持播放。",
+                &error,
+            );
+        }
+        if let Err(error) = self
+            .videos
+            .audio(&connected, self.settings.video.audio_monitor.as_deref())
+        {
+            show_error(self.owner, "视频音频路由失败，已停止启用新音轨。", &error);
         }
     }
 
     fn accept_video(&mut self, id: usize) {
-        if !self
-            .pending_video
-            .as_ref()
-            .is_some_and(|v| v.playback.contains(id))
-        {
-            return;
-        }
-        let was_ended = self.playback.as_ref().is_some_and(|p| p.ended);
-        let result = (|| {
-            let pending = self.pending_video.as_mut().unwrap();
-            if !pending.playback.mark_ready(id)? {
-                return Ok(None);
-            }
-            let manual = pending.restoring && self.paused;
-            pending.playback.ended = pending.restoring && was_ended;
-            let should_pause = playback_state::state(
-                manual,
-                LOCKED.get(),
-                full_screen(self.owner),
-                pending.playback.ended,
-                &pending.settings.video,
-            )
-            .should_pause();
-            pending.playback.set_paused(should_pause)?;
-            pending.playback.show()?;
-            Ok(Some(should_pause))
-        })();
-        match result {
+        let connected = monitors::enumerate().unwrap_or_default();
+        match self.videos.ready(id, LOCKED.get(), |id| {
+            full_screen_monitor(self.owner, id, &connected)
+        }) {
+            Ok(Some(commit)) => self.commit_video(commit),
             Ok(None) => {}
-            Ok(Some(paused)) => {
-                let mut candidate = self.pending_video.take().unwrap();
-                candidate.playback.ready = true;
-                candidate.playback.paused = paused;
-                self.clear_picture_preview();
-                self.playback = Some(candidate.playback);
-                if !candidate.restoring {
-                    self.paused = false;
-                }
-                self.playback_fault = false;
-                self.needs_video_rebuild = false;
-                self.rebuild_attempts = 0;
-                self.video_path = Some(candidate.path.clone());
-                // List edits made while this video was loading must survive the handoff.
-                self.settings.video = candidate.settings.video;
-                self.record_media(&candidate.path);
-                self.save_settings();
-                if candidate.report_to_gallery {
-                    self.gallery_feedback("视频壁纸已应用。");
-                }
-            }
             Err(error) => self.video_error(id, error),
         }
     }
 
     fn video_error(&mut self, id: usize, error: Error) {
-        if self
-            .pending_video
-            .as_ref()
-            .is_some_and(|v| v.playback.contains(id))
-        {
-            let candidate = self.pending_video.take().unwrap();
-            if candidate.restoring {
-                self.playback_fault = true;
+        match self.videos.fail(id) {
+            Some(true) if self.gallery_window.is_some() => {
+                self.gallery_feedback(&format!("视频壁纸应用失败，已保留之前壁纸。{error}"))
             }
-            if candidate.report_to_gallery && self.gallery_window.is_some() {
-                self.gallery_feedback(&format!("视频壁纸应用失败。{error}"));
-            } else {
-                show_error(
-                    self.owner,
-                    "新视频无法播放，已保留之前的壁纸。请尝试本地 H.264 编码的 MP4。",
-                    &error,
-                );
-            }
-        } else if self.playback.as_ref().is_some_and(|v| v.contains(id)) {
-            if let Some(active) = &mut self.playback {
-                let _ = active.set_paused(true);
-                active.paused = true;
-            }
-            self.playback_fault = true;
-            show_error(
+            Some(_) => show_error(
                 self.owner,
-                "视频播放中断。请检查文件或重新选择视频。",
+                "视频无法播放；其他显示器与之前有效壁纸已保留。",
                 &error,
-            );
+            ),
+            None => {}
         }
     }
 
     fn toggle_video(&mut self) {
-        if self.playback_fault {
-            self.playback_fault = false;
-            self.playback = None;
-            self.paused = false;
-        } else if let Some(active) = &mut self.playback {
-            if active.ended {
-                let _ = active.restart();
-                active.ended = false;
-                self.paused = false;
-            } else {
-                self.paused = !self.paused;
+        self.videos.toggle();
+        self.update_or_pause();
+    }
+
+    fn clear_videos(&mut self, target: Option<&str>) {
+        self.videos.clear(target);
+        if !self.videos.has_video() {
+            self.notifications = None;
+            unsafe {
+                let _ = KillTimer(Some(self.owner), VIDEO_TIMER);
             }
         } else {
-            self.paused = !self.paused;
+            self.update_or_pause();
         }
-        self.update_or_pause();
+    }
+
+    fn restore_monitor_videos(&mut self) {
+        let entries = self.settings.monitor_assignments.clone();
+        let Ok(connected) = monitors::enumerate() else {
+            return;
+        };
+        for entry in entries {
+            let Some(path) = entry
+                .media_path
+                .as_deref()
+                .map(PathBuf::from)
+                .filter(|p| is_video(p))
+            else {
+                continue;
+            };
+            let mut video = entry.video.unwrap_or_else(|| self.settings.video.clone());
+            video.target = config::VideoTarget::Monitor(entry.id.clone());
+            // Persist disconnected records as dormant slots; never move their video onto another screen.
+            self.videos
+                .restore_record(entry.id, path, video, &connected);
+        }
+        if self.videos.has_video() {
+            unsafe {
+                let _ = SetTimer(Some(self.owner), VIDEO_TIMER, 1000, None);
+            }
+            self.notifications
+                .get_or_insert_with(|| Notifications::new(self.owner));
+            self.update_or_pause();
+        }
     }
 
     fn record_media(&mut self, path: &Path) {
@@ -1415,168 +1441,471 @@ impl App {
             .as_mut()
             .map_or_else(Vec::new, |window| window.take_actions());
         for action in actions {
-            use library::Action;
-            match action {
+            use library::{Action, Target, TargetEdit};
+            let (target, edit) = match action {
                 Action::Close => {
                     self.library_window = None;
                     break;
                 }
+                Action::SetScope(scope) => {
+                    self.settings.slideshow.scope = scope;
+                    self.sync_slideshow();
+                    self.save_settings();
+                    continue;
+                }
+                Action::Edit { target, edit } => (target, edit),
+                Action::AddFiles => (Target::All, TargetEdit::AddFiles),
+                Action::AddRecent(paths) => (Target::All, TargetEdit::AddRecent(paths)),
+                Action::RemoveSlides(paths) => (Target::All, TargetEdit::RemoveSlides(paths)),
                 Action::MoveSlide { path, direction } => {
-                    if library::move_slide(&mut self.settings.slideshow, &path, direction) {
-                        self.save_settings();
-                    }
-                }
-                Action::AddFiles => {
-                    let owner = self
-                        .library_window
-                        .as_ref()
-                        .map_or(self.owner, |window| window.hwnd());
-                    match choose_images(owner) {
-                        Ok(paths) => {
-                            slideshow::add_paths(&mut self.settings.slideshow, paths);
-                            self.save_settings();
-                        }
-                        Err(error) => show_error(owner, "无法添加轮播图片。", &error),
-                    }
-                }
-                Action::AddRecent(paths) => {
-                    slideshow::add_paths(&mut self.settings.slideshow, paths);
-                    self.save_settings();
-                }
-                Action::RemoveSlides(paths) => {
-                    self.settings
-                        .slideshow
-                        .paths
-                        .retain(|item| !paths.contains(item));
-                    if self.settings.slideshow.paths.is_empty() {
-                        self.settings.slideshow.running = false;
-                    }
-                    if self
-                        .settings
-                        .slideshow
-                        .last_path
-                        .as_ref()
-                        .is_some_and(|path| paths.contains(path))
-                    {
-                        self.settings.slideshow.last_path = None;
-                    }
-                    self.settings.slideshow.current_index = self
-                        .settings
-                        .current_media
-                        .as_ref()
-                        .and_then(|media| {
-                            self.settings
-                                .slideshow
-                                .paths
-                                .iter()
-                                .position(|path| path == &media.path)
-                        })
-                        .unwrap_or(0);
-                    self.slide_clock.reset(Instant::now());
-                    self.save_settings();
+                    (Target::All, TargetEdit::MoveSlide { path, direction })
                 }
                 Action::Configure {
                     interval,
                     random,
                     start,
                 } => {
-                    let Some(seconds) = interval.parse::<u64>().ok().filter(|n| {
-                        (slideshow::MIN_INTERVAL..=slideshow::MAX_INTERVAL).contains(n)
-                    }) else {
-                        show_error(
-                            self.owner,
-                            "轮播间隔无效。",
-                            &Error::new(E_INVALIDARG, "请输入 5 到 86400 之间的整数秒数。"),
-                        );
-                        continue;
-                    };
-                    let interval_changed = self.settings.slideshow.interval_seconds != seconds;
-                    self.settings.slideshow.interval_seconds = seconds;
-                    self.settings.slideshow.random_order = random;
-                    if interval_changed {
-                        self.slide_clock.reset(Instant::now());
-                    }
-                    if start {
-                        self.settings.slideshow.running = true;
-                        let current_in_list =
-                            self.settings.current_media.as_ref().is_some_and(|media| {
-                                media.kind == config::MediaKind::Image
-                                    && Path::new(&media.path).is_file()
-                                    && self.settings.slideshow.paths.contains(&media.path)
-                            });
-                        if !current_in_list
-                            || self.video_path.is_some()
-                            || self.pending_video.is_some()
-                        {
-                            if let Err(error) = self.advance_slide() {
-                                show_error(self.owner, "无法开始轮播。", &error);
-                            }
-                        }
-                    }
-                    self.save_settings();
+                    let folder = self.settings.slideshow.folder.clone();
+                    (
+                        Target::All,
+                        TargetEdit::Configure {
+                            interval,
+                            inherit_interval: false,
+                            random,
+                            start,
+                            folder,
+                        },
+                    )
                 }
-                Action::Pause => {
-                    self.settings.slideshow.running = false;
-                    self.save_settings();
+                Action::Pause => (Target::All, TargetEdit::Pause),
+                Action::Next => (Target::All, TargetEdit::Next),
+            };
+            if let Err(error) = self.edit_rotation(target, edit) {
+                show_error(
+                    self.library_window
+                        .as_ref()
+                        .map_or(self.owner, |window| window.hwnd()),
+                    "无法更新轮播。",
+                    &error,
+                );
+            }
+        }
+        self.refresh_library();
+    }
+
+    fn rotation_target(target: &library::Target) -> rotation::RotationTarget {
+        match target {
+            library::Target::All => rotation::RotationTarget::All,
+            library::Target::Monitor(id) => rotation::RotationTarget::Monitor(id.clone()),
+        }
+    }
+
+    fn library_target(target: &rotation::RotationTarget) -> library::Target {
+        match target {
+            rotation::RotationTarget::All => library::Target::All,
+            rotation::RotationTarget::Monitor(id) => library::Target::Monitor(id.clone()),
+        }
+    }
+
+    fn edit_rotation(&mut self, target: library::Target, edit: library::TargetEdit) -> Result<()> {
+        use library::TargetEdit;
+        let owner = self
+            .library_window
+            .as_ref()
+            .map_or(self.owner, |window| window.hwnd());
+        let key = Self::rotation_target(&target);
+        let mut refresh = false;
+        let mut start_requested = false;
+        match edit {
+            TargetEdit::Next => {
+                self.sync_slideshow();
+                let deferred = self.save_deferred.replace(true);
+                let result = self.advance_target(&key);
+                self.finish_rotation_save(deferred);
+                return result.map(|_| ());
+            }
+            TargetEdit::AddFiles => {
+                let paths = choose_images(owner)?;
+                if paths.is_empty() {
+                    return Ok(());
                 }
-                Action::Next => {
-                    if let Err(error) = self.advance_slide() {
-                        show_error(self.owner, "无法切换轮播图片。", &error);
+                rotation_app::edit(&mut self.settings, &target, |value| {
+                    slideshow::add_paths(value, paths);
+                });
+            }
+            TargetEdit::AddRecent(paths) => {
+                rotation_app::edit(&mut self.settings, &target, |value| {
+                    slideshow::add_paths(value, paths);
+                });
+            }
+            TargetEdit::RemoveSlides(paths) => {
+                rotation_app::edit(&mut self.settings, &target, |value| {
+                    value
+                        .paths
+                        .retain(|item| !paths.iter().any(|path| item.eq_ignore_ascii_case(path)));
+                    if value.folder.is_none() && value.paths.is_empty() {
+                        value.running = false;
                     }
+                    if value.last_path.as_ref().is_some_and(|item| {
+                        paths.iter().any(|path| item.eq_ignore_ascii_case(path))
+                    }) {
+                        value.last_path = None;
+                    }
+                    value.current_index = value
+                        .last_path
+                        .as_ref()
+                        .and_then(|path| {
+                            value
+                                .paths
+                                .iter()
+                                .position(|item| item.eq_ignore_ascii_case(path))
+                        })
+                        .unwrap_or(0);
+                });
+            }
+            TargetEdit::MoveSlide { path, direction } => {
+                rotation_app::edit(&mut self.settings, &target, |value| {
+                    library::move_slide(value, &path, direction);
+                });
+            }
+            TargetEdit::Configure {
+                interval,
+                inherit_interval,
+                random,
+                start,
+                folder,
+            } => {
+                let inherit = matches!(&target, library::Target::Monitor(_))
+                    && (inherit_interval || interval.trim().is_empty());
+                let seconds = if inherit {
+                    self.settings.slideshow.interval_seconds
+                } else {
+                    interval
+                        .trim()
+                        .parse::<u64>()
+                        .ok()
+                        .filter(|n| (slideshow::MIN_INTERVAL..=slideshow::MAX_INTERVAL).contains(n))
+                        .ok_or_else(|| {
+                            Error::new(E_INVALIDARG, "请输入 5 到 86400 之间的整数秒数。")
+                        })?
+                };
+                let mut value = rotation_app::settings(&self.settings, &target);
+                value.interval_seconds = seconds;
+                value.random_order = random;
+                value.folder = folder;
+                if start {
+                    value.running = true;
+                }
+                rotation_app::store(&mut self.settings, &target, value, inherit);
+                start_requested = start;
+                refresh = start;
+            }
+            TargetEdit::ChooseFolder { mut source } => {
+                let Some(path) = choose_folder(owner)? else {
+                    return Ok(());
+                };
+                source.path = path.to_string_lossy().into_owned();
+                rotation_app::edit(&mut self.settings, &target, |value| {
+                    value.folder = Some(source)
+                });
+                refresh = true;
+            }
+            TargetEdit::RefreshFolder { source } => {
+                rotation_app::edit(&mut self.settings, &target, |value| {
+                    value.folder = Some(source)
+                });
+                refresh = true;
+            }
+            TargetEdit::SetSource(source) => {
+                rotation_app::edit(&mut self.settings, &target, |value| value.folder = source);
+                refresh = true;
+            }
+            TargetEdit::Pause => {
+                rotation_app::edit(&mut self.settings, &target, |value| value.running = false);
+                self.rotation_start.remove(&key);
+            }
+        }
+        self.sync_slideshow();
+        if refresh {
+            self.rotation.refresh(&key, Instant::now());
+        }
+        if start_requested {
+            // Explicit Start can replace a manually selected video, after a folder snapshot is ready.
+            self.rotation
+                .set_pause(&key, rotation::PauseReason::Manual, false, Instant::now());
+            self.rotation.set_pause(
+                &key,
+                rotation::PauseReason::ApplyError,
+                false,
+                Instant::now(),
+            );
+            self.rotation_start.insert(key);
+        }
+        let deferred = self.save_deferred.replace(true);
+        self.save_settings();
+        self.rotation_tick(false);
+        self.finish_rotation_save(deferred);
+        Ok(())
+    }
+
+    fn finish_rotation_save(&self, deferred: bool) {
+        self.save_deferred.set(deferred);
+        if !deferred && self.save_pending.replace(false) {
+            self.save_settings();
+        }
+    }
+
+    fn advance_target(&mut self, target: &rotation::RotationTarget) -> Result<bool> {
+        let now = Instant::now();
+        let candidates = self.rotation.next_candidates(target, now);
+        if candidates.is_empty()
+            && self
+                .rotation
+                .runtime(target)
+                .is_some_and(|runtime| runtime.scanning())
+        {
+            return Ok(false);
+        }
+        let mut last_error = None;
+        for entry in candidates {
+            let path = PathBuf::from(&entry.path);
+            // Engine and every application boundary independently reject videos.
+            if !slideshow::is_image(&path) {
+                continue;
+            }
+            let result = match target {
+                rotation::RotationTarget::All => {
+                    let mut candidate = self.settings.clone();
+                    if candidate.image.mode == config::ImageDisplayMode::Crop {
+                        candidate.image = config::ImageSettings::default();
+                    }
+                    self.apply_candidate(path, candidate)
+                }
+                rotation::RotationTarget::Monitor(id) => {
+                    let connected = monitors::enumerate()?;
+                    let mut image = self
+                        .settings
+                        .monitor_assignments
+                        .iter()
+                        .find(|entry| entry.id == *id)
+                        .map(image_assignment::settings)
+                        .unwrap_or_else(|| self.settings.image.clone());
+                    if image.mode == config::ImageDisplayMode::Crop {
+                        image = config::ImageSettings::default();
+                    }
+                    self.apply_monitor_image_with_origin(&path, Some(id), image, &connected, false)
+                }
+            };
+            match result {
+                Ok(()) => {
+                    self.rotation.applied(target, &entry.path, now);
+                    let index = self
+                        .rotation
+                        .runtime(target)
+                        .and_then(|runtime| runtime.current_index())
+                        .unwrap_or(0);
+                    rotation_app::current(
+                        &mut self.settings,
+                        &Self::library_target(target),
+                        &entry.path,
+                        index,
+                    );
+                    self.rotation_start.remove(target);
+                    self.save_settings();
+                    return Ok(true);
+                }
+                Err(error) => {
+                    self.rotation.failed(target, &entry.path);
+                    last_error = Some(error);
                 }
             }
         }
+        self.rotation.exhausted(target, now);
+        self.rotation_start.remove(target);
+        let detail = self
+            .rotation
+            .runtime(target)
+            .and_then(|runtime| runtime.last_error.clone())
+            .unwrap_or_else(|| "轮播来源中没有可用图片，请添加图片或修复失效路径。".into());
+        Err(last_error.unwrap_or_else(|| Error::new(E_FAIL, detail)))
     }
 
     fn advance_slide(&mut self) -> Result<()> {
-        let current = self
-            .settings
-            .current_media
-            .as_ref()
-            .map(|item| item.path.as_str())
-            .filter(|path| self.settings.slideshow.paths.iter().any(|p| p == path))
-            .or(self.settings.slideshow.last_path.as_deref());
-        let order = slideshow::candidates(&self.settings.slideshow, current, &mut self.random_seed);
-        let mut last_error = None;
-        for index in order {
-            let path = PathBuf::from(&self.settings.slideshow.paths[index]);
-            if !slideshow::is_image(&path) || !path.is_file() {
-                continue;
-            }
-            let mut candidate = self.settings.clone();
-            candidate.slideshow.current_index = index;
-            candidate.slideshow.last_path = Some(candidate.slideshow.paths[index].clone());
-            if candidate.image.mode == config::ImageDisplayMode::Crop {
-                candidate.image = config::ImageSettings {
-                    mode: config::ImageDisplayMode::Fill,
-                    ..Default::default()
-                };
-            }
-            match self.apply_candidate(path, candidate) {
-                Ok(()) => {
-                    self.slide_clock.reset(Instant::now());
-                    return Ok(());
-                }
-                Err(error) => last_error = Some(error),
+        self.sync_slideshow();
+        let deferred = self.save_deferred.replace(true);
+        let targets = self.rotation.running_targets();
+        let mut error = None;
+        for target in targets {
+            if let Err(failure) = self.advance_target(&target) {
+                error = Some(failure);
             }
         }
-        self.settings.slideshow.running = false;
-        self.save_settings();
-        Err(last_error.unwrap_or_else(|| {
-            Error::new(E_FAIL, "轮播清单中没有可用图片，请添加图片或修复失效路径。")
-        }))
+        self.finish_rotation_save(deferred);
+        error.map_or(Ok(()), Err)
     }
 
     fn sync_slideshow(&mut self) {
-        let enabled = self.settings.slideshow.running
-            && !self.settings.slideshow.paths.is_empty()
-            && self.video_path.is_none()
-            && self.pending_video.is_none();
-        self.slide_clock.sync(
-            enabled,
-            self.settings.slideshow.interval_seconds,
-            Instant::now(),
-        );
+        use rotation::{PauseReason, RotationTarget};
+        let Ok(connected) = monitors::enumerate() else {
+            return;
+        };
+        let ids = connected
+            .iter()
+            .map(|monitor| monitor.id.clone())
+            .collect::<Vec<_>>();
+        let now = Instant::now();
+        self.rotation.sync(&self.settings, &ids, now);
+        let targets = self
+            .rotation
+            .runtimes()
+            .map(|(target, _)| target.clone())
+            .collect::<Vec<_>>();
+        for target in targets {
+            let monitor = match &target {
+                RotationTarget::All => None,
+                RotationTarget::Monitor(id) => Some(id.as_str()),
+            };
+            let fullscreen = if let Some(id) = monitor {
+                full_screen_monitor(self.owner, id, &connected)
+            } else {
+                connected
+                    .iter()
+                    .any(|display| full_screen_monitor(self.owner, &display.id, &connected))
+            };
+            self.rotation.set_pause(
+                &target,
+                PauseReason::Locked,
+                SUSPENDED.get() || (LOCKED.get() && self.settings.video.pause_on_lock),
+                now,
+            );
+            self.rotation.set_pause(
+                &target,
+                PauseReason::Fullscreen,
+                self.settings.video.pause_on_fullscreen && fullscreen,
+                now,
+            );
+            self.rotation.set_pause(
+                &target,
+                PauseReason::Video,
+                self.videos.occupies(monitor),
+                now,
+            );
+        }
+    }
+
+    fn rotation_tick(&mut self, timed: bool) {
+        use rotation::PauseReason;
+        let deferred = self.save_deferred.replace(true);
+        self.sync_slideshow();
+        let now = Instant::now();
+        self.rotation.poll(now);
+        let mut targets = self
+            .rotation
+            .runtimes()
+            .filter(|(target, runtime)| {
+                let requested = self.rotation_start.contains(*target);
+                let blocked = [
+                    PauseReason::InactiveScope,
+                    PauseReason::Disconnected,
+                    PauseReason::Locked,
+                    PauseReason::Fullscreen,
+                    PauseReason::Manual,
+                    PauseReason::ScanError,
+                ]
+                .iter()
+                .any(|reason| runtime.pause_reasons.contains(reason));
+                runtime.running
+                    && !blocked
+                    && !runtime.snapshot.entries.is_empty()
+                    && (requested || runtime.needs_initial_image())
+            })
+            .map(|(target, _)| target.clone())
+            .collect::<Vec<_>>();
+        if timed {
+            for target in self.rotation.due(now) {
+                if !targets.contains(&target) {
+                    targets.push(target);
+                }
+            }
+        }
+        for target in targets {
+            if let Err(error) = self.advance_target(&target) {
+                show_error(self.owner, "轮播已暂停，当前壁纸保留。", &error);
+            }
+        }
+        self.rotation_start.retain(|target| {
+            self.rotation
+                .runtime(target)
+                .is_some_and(|runtime| runtime.running)
+        });
+        self.finish_rotation_save(deferred);
+    }
+
+    fn refresh_rotation_sources(&mut self) {
+        self.sync_slideshow();
+        let targets = self
+            .rotation
+            .runtimes()
+            .map(|(target, _)| target.clone())
+            .collect::<Vec<_>>();
+        for target in targets {
+            self.rotation.refresh(&target, Instant::now());
+        }
+        self.refresh_library();
+    }
+
+    fn refresh_library(&mut self) {
+        let Some(window) = self.library_window.as_mut() else {
+            return;
+        };
+        let connected = monitors::enumerate().unwrap_or_default();
+        let target = window.target();
+        let monitor = match &target {
+            library::Target::All => None,
+            library::Target::Monitor(id) => Some(id.as_str()),
+        };
+        window.refresh_with_monitors(&self.settings, &connected, self.videos.occupies(monitor));
+        for (key, runtime) in self.rotation.runtimes() {
+            let target = Self::library_target(key);
+            let paths = runtime
+                .snapshot
+                .entries
+                .iter()
+                .map(|entry| entry.path.clone())
+                .collect::<Vec<_>>();
+            let mut status = format!(
+                "已载入 {} 张图片；失效 {} 张；已跳过 {} 项。",
+                paths.len(),
+                runtime.invalid.len(),
+                runtime.snapshot.skipped
+            );
+            if runtime.scanning() {
+                status.push_str(" 正在扫描…");
+            }
+            if runtime.snapshot.truncated {
+                status.push_str(" 来源过大，已截断为前 10000 项。");
+            }
+            if let Some(error) = &runtime.last_error {
+                status.push_str(&format!(" 已暂停：{error}。"));
+            } else if runtime
+                .pause_reasons
+                .contains(&rotation::PauseReason::Disconnected)
+            {
+                status.push_str(" 目标显示器已断开。");
+            } else if runtime
+                .pause_reasons
+                .contains(&rotation::PauseReason::Locked)
+            {
+                status.push_str(" 锁屏或休眠暂停。");
+            } else if runtime
+                .pause_reasons
+                .contains(&rotation::PauseReason::Fullscreen)
+            {
+                status.push_str(" 全屏应用期间暂停。");
+            }
+            window.refresh_source(&target, &paths, &status, runtime.scanning());
+            window.refresh_failures(&target, &runtime.invalid);
+        }
     }
 
     fn apply_manual(&mut self, path: PathBuf) {
@@ -1603,8 +1932,15 @@ impl App {
 
     fn set_settings(&mut self, flags: usize) {
         settings_update::apply(&mut self.settings, flags);
-        if let Some(pending) = &mut self.pending_video {
-            settings_update::apply(&mut pending.settings, flags);
+        self.videos.policies(
+            self.settings.video.pause_on_fullscreen,
+            self.settings.video.pause_on_lock,
+        );
+        for entry in &mut self.settings.monitor_assignments {
+            if let Some(video) = &mut entry.video {
+                video.pause_on_fullscreen = self.settings.video.pause_on_fullscreen;
+                video.pause_on_lock = self.settings.video.pause_on_lock;
+            }
         }
         let startup_enabled = flags & (1 << 14) != 0;
         match startup::set_enabled(startup_enabled) {
@@ -1623,6 +1959,7 @@ impl App {
         {
             return;
         }
+        self.gallery_import = None;
         self.gallery_window = None;
         match gallery::Gallery::open(self.owner, &self.settings) {
             Ok(window) => self.gallery_window = Some(window),
@@ -1648,7 +1985,14 @@ impl App {
                     Ok(paths) => self.import_gallery_files(paths),
                     Err(error) => self.gallery_feedback(&format!("无法打开文件选择器。{error}")),
                 },
+                Action::ImportFolder => match choose_folder(owner) {
+                    Ok(Some(path)) => self.import_gallery_files(vec![path]),
+                    Ok(None) => {}
+                    Err(error) => self.gallery_feedback(&format!("无法打开文件夹选择器。{error}")),
+                },
                 Action::Drop(paths) => self.import_gallery_files(paths),
+                Action::Relink(path) => self.gallery_relink(path),
+                Action::ClearInvalid => self.gallery_clear_invalid(),
                 Action::Apply(selection) => {
                     self.gallery_feedback("正在应用壁纸…");
                     match self.apply_gallery_selection(selection) {
@@ -1693,6 +2037,7 @@ impl App {
                 Action::Settings => self.open_settings(),
                 Action::Slideshow => self.open_library(),
                 Action::Close => {
+                    self.gallery_import = None;
                     self.crop_window = None;
                     self.gallery_window = None;
                     break;
@@ -1702,33 +2047,125 @@ impl App {
     }
 
     fn import_gallery_files(&mut self, paths: Vec<PathBuf>) {
-        if paths.is_empty() {
+        if paths.is_empty() || self.gallery_import.is_some() {
             return;
         }
-        let mut paths_to_import = Vec::new();
-        let mut skipped = 0;
-        for path in paths {
-            if !path.is_file() || !(is_video(&path) || slideshow::is_image(&path)) {
-                skipped += 1;
-                continue;
+        let Some(window) = self.gallery_window.as_mut() else {
+            return;
+        };
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let owner = self.owner.0 as usize;
+        let worker = std::thread::Builder::new()
+            .name("wallpaper-folder-import".into())
+            .spawn(move || {
+                let mut result = GalleryImport {
+                    paths: Vec::new(),
+                    skipped: 0,
+                    truncated: false,
+                    errors: Vec::new(),
+                };
+                let mut seen = std::collections::HashSet::new();
+                for path in paths {
+                    let candidates = if path.is_dir() {
+                        let source = config::FolderSource {
+                            path: path.to_string_lossy().into_owned(),
+                            recursive: false,
+                            sort: config::FolderSort::Name,
+                            include_hidden: false,
+                        };
+                        let scan = folder::scan(
+                            &source,
+                            folder::ScanPurpose::Library,
+                            folder::ScanLimits::default(),
+                        );
+                        result.skipped = result.skipped.saturating_add(scan.skipped);
+                        result.truncated |= scan.truncated;
+                        if let Some(error) = scan.error {
+                            result.errors.push(error);
+                        }
+                        scan.entries
+                            .into_iter()
+                            .map(|entry| PathBuf::from(entry.path))
+                            .collect()
+                    } else if path.is_file() && (is_video(&path) || slideshow::is_image(&path)) {
+                        vec![path]
+                    } else {
+                        result.skipped = result.skipped.saturating_add(1);
+                        Vec::new()
+                    };
+                    for path in candidates {
+                        if seen.insert(path.to_string_lossy().to_lowercase()) {
+                            if result.paths.len() == 10_000 {
+                                result.truncated = true;
+                                break;
+                            }
+                            result.paths.push(path);
+                        }
+                    }
+                    if result.truncated && result.paths.len() == 10_000 {
+                        break;
+                    }
+                }
+                if sender.send(result).is_ok() {
+                    unsafe {
+                        let _ = PostMessageW(
+                            Some(HWND(owner as *mut _)),
+                            FOLDER_SCAN_MESSAGE,
+                            WPARAM(0),
+                            LPARAM(0),
+                        );
+                    }
+                }
+            });
+        match worker {
+            Ok(_) => {
+                window.set_importing(true);
+                self.gallery_import = Some(receiver);
+                self.gallery_feedback("正在扫描文件夹，请稍候…");
             }
-            paths_to_import.push(path);
+            Err(error) => self.gallery_feedback(&format!("无法启动目录扫描。{error}")),
         }
-        for path in paths_to_import.iter().rev() {
+    }
+
+    fn finish_gallery_import(&mut self) {
+        let Some(receiver) = &self.gallery_import else {
+            return;
+        };
+        let result = match receiver.try_recv() {
+            Ok(result) => result,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return,
+            Err(_) => {
+                self.gallery_import = None;
+                if let Some(window) = &mut self.gallery_window {
+                    window.set_importing(false);
+                }
+                self.gallery_feedback("目录扫描未完成，请重试。");
+                return;
+            }
+        };
+        self.gallery_import = None;
+        let Some(window) = &mut self.gallery_window else {
+            return;
+        };
+        window.set_importing(false);
+        let count = result.paths.len();
+        for path in result.paths.iter().take(100).rev() {
             config::remember_recent(&mut self.settings, media_entry(path));
         }
-        if !paths_to_import.is_empty() {
-            self.save_settings();
-            if let Some(window) = &mut self.gallery_window {
-                window.refresh(&self.settings);
-                window.add_imports(paths_to_import);
-            }
-        }
-        if skipped != 0 {
-            self.gallery_feedback(&format!(
-                "已跳过 {skipped} 个不存在或不支持的文件。支持 JPG、PNG、BMP 和 MP4。"
-            ));
-        }
+        window.refresh(&self.settings);
+        window.add_imports(result.paths);
+        self.save_settings();
+        self.gallery_feedback(&format!(
+            "扫描到 {count} 项，已导入最近库前 {} 项，跳过 {} 项。{}{}",
+            count.min(100),
+            result.skipped,
+            if result.truncated {
+                "已达到 10,000 项上限。"
+            } else {
+                ""
+            },
+            result.errors.join("；")
+        ));
     }
 
     fn open_gallery_crop(&mut self, selection: gallery::Selection) -> Result<()> {
@@ -1808,9 +2245,12 @@ impl App {
                 .map_or(config::VideoTarget::All, config::VideoTarget::Monitor);
             candidate.video.mute = selection.mute;
             candidate.video.loop_playback = selection.looping;
+            candidate.video.display_mode = selection.video_mode;
+            candidate.video.volume = selection.volume;
+            candidate.video.audio_monitor = selection.audio_monitor;
             self.apply_candidate(path, candidate)?;
-            if let Some(pending) = &mut self.pending_video {
-                pending.report_to_gallery = true;
+            if self.videos.loading() {
+                self.videos.report_pending();
                 return Ok(false);
             }
             return Ok(true);
@@ -1832,7 +2272,7 @@ impl App {
         if selection.target.is_none() && image.mode != config::ImageDisplayMode::Crop {
             let mut candidate = self.settings.clone();
             candidate.image = image;
-            candidate.slideshow.running = false;
+            rotation_app::pause_manual(&mut candidate, None);
             self.apply_candidate(path, candidate)?;
         } else {
             self.apply_monitor_image(&path, selection.target.as_deref(), image, &connected)?;
@@ -1847,6 +2287,20 @@ impl App {
         image: config::ImageSettings,
         connected: &[monitors::Monitor],
     ) -> Result<()> {
+        self.apply_monitor_image_with_origin(path, target, image, connected, true)
+    }
+
+    fn apply_monitor_image_with_origin(
+        &mut self,
+        path: &Path,
+        target: Option<&str>,
+        image: config::ImageSettings,
+        connected: &[monitors::Monitor],
+        manual: bool,
+    ) -> Result<()> {
+        if !slideshow::is_image(path) {
+            return Err(Error::new(E_INVALIDARG, "轮播只支持图片。"));
+        }
         let locations = self
             .locations
             .as_ref()
@@ -1877,17 +2331,17 @@ impl App {
         }
         wallpaper::apply_targets(&outputs)?;
         self.clear_picture_preview();
-        self.pending_video = None;
-        self.playback = None;
-        self.video_path = None;
-        self.playback_fault = false;
-        self.notifications = None;
-        unsafe {
-            let _ = KillTimer(Some(self.owner), VIDEO_TIMER);
-        }
+        self.clear_videos(target);
         candidate.per_monitor_images = true;
         candidate.image = image;
-        candidate.slideshow.running = false;
+        if manual {
+            rotation_app::pause_manual(&mut candidate, target);
+        }
+        for entry in &mut candidate.monitor_assignments {
+            if target.is_none_or(|id| id == entry.id) {
+                entry.video = None;
+            }
+        }
         if target.is_none() {
             candidate.main_image = Some(path.to_string_lossy().into_owned());
         }
@@ -1946,6 +2400,13 @@ impl App {
                 .iter_mut()
                 .find(|entry| entry.id == monitor.id)
                 .ok_or(E_FAIL)?;
+            if entry
+                .media_path
+                .as_deref()
+                .is_some_and(|p| is_video(Path::new(p)))
+            {
+                continue;
+            }
             match image_assignment::prepare(
                 entry,
                 monitor,
@@ -1979,15 +2440,25 @@ impl App {
                 .ok_or_else(|| Error::new(E_FAIL, "用户数据目录不可用。"))?;
             let mut protected = cache::protected_sources(&self.settings);
             protected.extend(wallpaper::current_paths()?);
-            let report = cache::clean(&locations.cache_dir, &protected)
+            let mut report = cache::clean(&locations.cache_dir, &protected)
                 .map_err(|e| Error::new(E_FAIL, e.to_string()))?;
+            match thumbs::clean(&locations.thumb_dir, 0) {
+                Ok(thumbnails) => {
+                    report.removed += thumbnails.removed;
+                    report.retained += thumbnails.retained;
+                    report.freed_bytes = report.freed_bytes.saturating_add(thumbnails.freed_bytes);
+                    report.failures.extend(thumbnails.failures);
+                }
+                Err(error) => report.failures.push(format!("缩略图缓存清理失败：{error}")),
+            }
             Ok::<_, Error>(report)
         })();
         match result {
             Ok(report) => {
                 let message = format!(
-                    "已清理 {} 个未使用缓存。保留 {} 个正在使用、无法确认归属或已修改的文件。{}",
+                    "已清理 {} 个未使用缓存，释放 {} 字节。保留 {} 个正在使用、无法确认归属或已修改的文件。{}",
                     report.removed,
+                    report.freed_bytes,
                     report.retained,
                     if report.failures.is_empty() {
                         String::new()
@@ -2043,14 +2514,9 @@ impl App {
                 self.crop_window = None;
                 self.library_window = None;
                 self.gallery_window = None;
-                self.pending_video = None;
-                self.playback = None;
-                self.video_path = None;
-                self.notifications = None;
-                self.playback_fault = false;
-                self.needs_video_rebuild = false;
-                self.paused = false;
-                self.slide_clock = slideshow::Clock::default();
+                self.clear_videos(None);
+                self.rotation = rotation::RotationEngine::default();
+                self.rotation_start.clear();
                 self.settings = settings;
                 unsafe {
                     let _ = KillTimer(Some(self.owner), VIDEO_TIMER);
@@ -2071,6 +2537,10 @@ impl App {
     }
 
     fn save_settings(&self) {
+        if self.save_deferred.get() {
+            self.save_pending.set(true);
+            return;
+        }
         let Some(locations) = &self.locations else {
             return;
         };
@@ -2097,7 +2567,7 @@ impl App {
     fn apply_with_origin(&mut self, path: PathBuf, manual: bool) {
         let mut candidate = self.settings.clone();
         if manual && !is_video(&path) {
-            candidate.slideshow.running = false;
+            rotation_app::pause_manual(&mut candidate, None);
         }
         let same_image = candidate
             .current_media
@@ -2124,23 +2594,6 @@ impl App {
             ));
         }
         if is_video(&path) {
-            if self.video_path.as_ref() == Some(&path)
-                && candidate.video.target == self.settings.video.target
-                && let Some(playback) = &self.playback
-            {
-                if let Err(error) =
-                    playback.configure(candidate.video.loop_playback, candidate.video.mute)
-                {
-                    let _ = playback
-                        .configure(self.settings.video.loop_playback, self.settings.video.mute);
-                    return Err(error);
-                }
-                self.pending_video = None;
-                self.settings = candidate;
-                self.save_settings();
-                self.update_or_pause();
-                return Ok(());
-            }
             return self.stage_video(path, candidate, false);
         }
         let target = crop::primary_target()?;
@@ -2186,15 +2639,7 @@ impl App {
         let _validated = Picture::load(&display_path, (320, 240), position, background)?;
         apply_picture(&display_path, &candidate.image.mode)?;
         self.clear_picture_preview();
-        self.playback = None;
-        self.pending_video = None;
-        self.playback_fault = false;
-        unsafe {
-            let _ = KillTimer(Some(self.owner), VIDEO_TIMER);
-        }
-        self.video_path = None;
-        self.notifications = None;
-        LOCKED.set(false);
+        self.clear_videos(None);
         if let Some(picture) = load_picture_preview(&display_path)
             && let Ok(window) = DesktopWindow::preview(picture)
             && unsafe { SetTimer(Some(self.owner), PICTURE_TIMER, PICTURE_POLL_MS, None) } != 0
@@ -2288,7 +2733,7 @@ impl Drop for ComApartment {
 fn run() -> Result<()> {
     let launch = launch::parse(std::env::args_os().skip(1))?;
     let instance =
-        Instance(unsafe { CreateMutexW(None, false, w!("Local\\LightShade.2B2703D7"))? });
+        Instance(unsafe { CreateMutexW(None, false, w!("Local\\LightShade.2B2703D7")) }?);
     if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
         let launch::Launch::Command(command) = &launch else {
             return Ok(());
@@ -2362,20 +2807,18 @@ fn run() -> Result<()> {
         crop_window: None,
         library_window: None,
         gallery_window: None,
-        slide_clock: slideshow::Clock::default(),
-        random_seed: std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(1, |d| d.as_nanos() as u64),
-        video_path: None,
-        playback: None,
-        pending_video: None,
-        playback_fault: false,
-        needs_video_rebuild: false,
-        rebuild_attempts: 0,
-        rebuild_after: Instant::now(),
+        gallery_import: None,
+        rotation: rotation::RotationEngine::new(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(1, |d| d.as_nanos() as u64),
+        ),
+        rotation_start: std::collections::HashSet::new(),
+        save_deferred: Cell::new(false),
+        save_pending: Cell::new(false),
+        videos: video_registry::VideoRegistry::default(),
         picture_preview: None,
         notifications: None,
-        paused: false,
     };
     let first_run = matches!(load_result, config::LoadResult::Missing(_));
     if first_run {
@@ -2387,13 +2830,7 @@ fn run() -> Result<()> {
     }
     match path {
         Some(path) => app.apply_manual(path),
-        None if app.settings.per_monitor_images
-            && app
-                .settings
-                .current_media
-                .as_ref()
-                .is_none_or(|media| media.kind == config::MediaKind::Image) =>
-        {
+        None if app.settings.per_monitor_images => {
             match app.restore_monitor_images() {
                 Ok(warnings) if !warnings.is_empty() => show_error(
                     owner,
@@ -2403,6 +2840,7 @@ fn run() -> Result<()> {
                 Err(error) => show_error(owner, "无法恢复显示器图片。", &error),
                 _ => {}
             }
+            app.restore_monitor_videos();
         }
         None => {
             let restored = app
@@ -2459,25 +2897,29 @@ fn run() -> Result<()> {
             _ => unsafe {
                 let settings_handled = current_settings_window()
                     .filter(|&hwnd| IsWindow(Some(hwnd)).as_bool())
+                    .filter(|&hwnd| message.hwnd == hwnd || IsChild(hwnd, message.hwnd).as_bool())
                     .is_some_and(|hwnd| IsDialogMessageW(hwnd, &message).as_bool());
                 let crop_handled = !settings_handled
-                    && app
-                        .crop_window
-                        .as_ref()
-                        .is_some_and(|window| IsDialogMessageW(window.hwnd(), &message).as_bool());
+                    && app.crop_window.as_ref().is_some_and(|window| {
+                        (message.hwnd == window.hwnd()
+                            || IsChild(window.hwnd(), message.hwnd).as_bool())
+                            && IsDialogMessageW(window.hwnd(), &message).as_bool()
+                    });
                 let library_handled = !settings_handled
                     && !crop_handled
-                    && app
-                        .library_window
-                        .as_ref()
-                        .is_some_and(|window| IsDialogMessageW(window.hwnd(), &message).as_bool());
+                    && app.library_window.as_ref().is_some_and(|window| {
+                        (message.hwnd == window.hwnd()
+                            || IsChild(window.hwnd(), message.hwnd).as_bool())
+                            && IsDialogMessageW(window.hwnd(), &message).as_bool()
+                    });
                 let gallery_handled = !settings_handled
                     && !crop_handled
                     && !library_handled
-                    && app
-                        .gallery_window
-                        .as_ref()
-                        .is_some_and(|window| IsDialogMessageW(window.hwnd(), &message).as_bool());
+                    && app.gallery_window.as_ref().is_some_and(|window| {
+                        (message.hwnd == window.hwnd()
+                            || IsChild(window.hwnd(), message.hwnd).as_bool())
+                            && IsDialogMessageW(window.hwnd(), &message).as_bool()
+                    });
                 if !settings_handled && !crop_handled && !library_handled && !gallery_handled {
                     let _ = TranslateMessage(&message);
                     DispatchMessageW(&message);
@@ -2492,10 +2934,11 @@ fn run() -> Result<()> {
                 launch::Command::Settings => app.open_settings(),
             }
         }
+        app.finish_gallery_import();
         let events = PENDING.replace(Pending::EMPTY);
         let action = if let Some(point) = events.menu_at {
             tray.menu(
-                app.video_path.as_ref().map(|_| app.paused),
+                app.videos.has_video().then(|| app.videos.manually_paused()),
                 app.playback_state(),
                 point,
                 &app.settings,
@@ -2523,7 +2966,7 @@ fn run() -> Result<()> {
                     app.apply_manual(PathBuf::from(&item.path));
                 }
             }
-            Action::Toggle if app.video_path.is_some() => app.toggle_video(),
+            Action::Toggle if app.videos.has_video() => app.toggle_video(),
             _ => {}
         }
         if events.gallery_action {
@@ -2546,13 +2989,8 @@ fn run() -> Result<()> {
         }
         if events.shell_changed {
             let _ = tray.add();
-            app.playback_fault = false;
         }
-        if (events.display_changed || events.shell_changed)
-            && app.settings.per_monitor_images
-            && app.video_path.is_none()
-            && app.pending_video.is_none()
-        {
+        if (events.display_changed || events.shell_changed) && app.settings.per_monitor_images {
             match app.restore_monitor_images() {
                 Ok(warnings) if !warnings.is_empty() => show_error(
                     owner,
@@ -2582,42 +3020,18 @@ fn run() -> Result<()> {
                     Error::from(if code < 0 { HRESULT(code) } else { E_FAIL }),
                 ),
                 video_events::Event::Ready(id) => app.accept_video(id),
-                video_events::Event::Ended(id) => {
-                    if !app.settings.video.loop_playback
-                        && let Some(active) = &mut app.playback
-                    {
-                        active.mark_ended(id);
-                    }
-                }
+                video_events::Event::Ended(id) => app.videos.ended(id),
             }
         }
         if events.display_changed || events.shell_changed {
-            app.playback_fault = false;
-            app.needs_video_rebuild = true;
-            app.rebuild_attempts = 0;
-            app.rebuild_after = Instant::now() + Duration::from_millis(500);
-            if let Some(pending) = app.pending_video.take() {
-                match app.stage_video(pending.path, pending.settings, pending.restoring) {
-                    Ok(()) => {
-                        if let Some(next) = &mut app.pending_video {
-                            next.report_to_gallery = pending.report_to_gallery;
-                        }
-                    }
-                    Err(error) if pending.report_to_gallery => {
-                        app.gallery_feedback(&format!("视频显示布局更新失败。{error}"));
-                    }
-                    Err(error) => {
-                        show_error(owner, "视频显示布局更新失败，保留之前的壁纸。", &error);
-                    }
-                }
+            if let Ok(connected) = monitors::enumerate() {
+                app.videos.topology(&connected, events.shell_changed);
             }
         }
         if events.video_timer {
-            if let Some(pending) = &app.pending_video
-                && pending.started.elapsed() > Duration::from_secs(30)
-            {
+            for id in app.videos.timed_out() {
                 app.video_error(
-                    pending.playback.id(),
+                    id,
                     Error::new(E_FAIL, "视频加载超时，请检查本地文件和编码。"),
                 );
             }
@@ -2630,19 +3044,8 @@ fn run() -> Result<()> {
         {
             app.update_or_pause();
         }
-        app.sync_slideshow();
-        if events.slideshow_timer && app.slide_clock.due(Instant::now()) {
-            if let Err(error) = app.advance_slide() {
-                show_error(app.owner, "轮播已暂停。", &error);
-            }
-            app.sync_slideshow();
-        }
-        if let Some(window) = &mut app.library_window {
-            window.refresh(
-                &app.settings,
-                app.video_path.is_some() || app.pending_video.is_some(),
-            );
-        }
+        app.rotation_tick(events.slideshow_timer);
+        app.refresh_library();
         let state = app.playback_state();
         tray.set_state(state);
         if let Some(window) = &mut app.gallery_window {
@@ -2663,6 +3066,28 @@ fn choose_images(owner: HWND) -> Result<Vec<String>> {
         .into_iter()
         .map(|path| path.to_string_lossy().into_owned())
         .collect())
+}
+
+fn choose_folder(owner: HWND) -> Result<Option<PathBuf>> {
+    unsafe {
+        let dialog: IFileOpenDialog =
+            CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
+        dialog.SetTitle(w!("导入壁纸文件夹"))?;
+        dialog.SetOptions(
+            dialog.GetOptions()? | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST,
+        )?;
+        match dialog.Show(Some(owner)) {
+            Err(error) if error.code() == HRESULT::from_win32(ERROR_CANCELLED.0) => {
+                return Ok(None);
+            }
+            result => result?,
+        }
+        let item = dialog.GetResult()?;
+        let path = item.GetDisplayName(SIGDN_FILESYSPATH)?;
+        let result = PathBuf::from(OsString::from_wide(path.as_wide()));
+        CoTaskMemFree(Some(path.0.cast()));
+        Ok(Some(result))
+    }
 }
 
 fn choose_files(owner: HWND, images_only: bool) -> Result<Vec<PathBuf>> {

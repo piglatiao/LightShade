@@ -10,11 +10,13 @@ use windows::Win32::Storage::FileSystem::{
 };
 use windows::core::PCWSTR;
 
-pub const CONFIG_VERSION: u32 = 2;
+pub const CONFIG_VERSION: u32 = 3;
 const MAX_CONFIG_BYTES: usize = 8 * 1024 * 1024;
 const APP_DIRECTORY: &str = "LightShade";
 const CONFIG_FILE: &str = "settings.json";
 const CACHE_DIRECTORY: &str = "cache";
+const THUMB_DIRECTORY: &str = "thumbs";
+const MAX_RECENT_MEDIA: usize = 100;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Settings {
@@ -114,6 +116,22 @@ pub struct VideoSettings {
     pub pause_on_lock: bool,
     #[serde(default)]
     pub target: VideoTarget,
+    #[serde(default)]
+    pub display_mode: VideoDisplayMode,
+    #[serde(default = "default_volume", deserialize_with = "read_volume")]
+    pub volume: u8,
+    #[serde(default)]
+    pub audio_monitor: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum VideoDisplayMode {
+    #[default]
+    Fill,
+    Fit,
+    Center,
+    Stretch,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -133,6 +151,9 @@ impl Default for VideoSettings {
             pause_on_fullscreen: true,
             pause_on_lock: true,
             target: VideoTarget::Primary,
+            display_mode: VideoDisplayMode::Fill,
+            volume: default_volume(),
+            audio_monitor: None,
         }
     }
 }
@@ -141,6 +162,10 @@ impl Default for VideoSettings {
 pub struct SlideshowSettings {
     #[serde(default)]
     pub paths: Vec<String>,
+    #[serde(default)]
+    pub folder: Option<FolderSource>,
+    #[serde(default)]
+    pub scope: SlideshowScope,
     #[serde(default = "default_slideshow_interval")]
     pub interval_seconds: u64,
     #[serde(default)]
@@ -157,6 +182,8 @@ impl Default for SlideshowSettings {
     fn default() -> Self {
         Self {
             paths: Vec::new(),
+            folder: None,
+            scope: SlideshowScope::AllScreens,
             interval_seconds: default_slideshow_interval(),
             random_order: false,
             running: false,
@@ -164,6 +191,50 @@ impl Default for SlideshowSettings {
             last_path: None,
         }
     }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FolderSource {
+    pub path: String,
+    #[serde(default)]
+    pub recursive: bool,
+    #[serde(default)]
+    pub sort: FolderSort,
+    #[serde(default)]
+    pub include_hidden: bool,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum FolderSort {
+    #[default]
+    Name,
+    Modified,
+    Size,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SlideshowScope {
+    #[default]
+    AllScreens,
+    PerMonitor,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct MonitorRotation {
+    #[serde(default)]
+    pub paths: Vec<String>,
+    #[serde(default)]
+    pub folder: Option<FolderSource>,
+    #[serde(default)]
+    pub interval_seconds: Option<u64>,
+    #[serde(default)]
+    pub random_order: bool,
+    #[serde(default)]
+    pub running: bool,
+    #[serde(default)]
+    pub last_path: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -180,6 +251,10 @@ pub struct MonitorAssignment {
     pub crop_lock_to_monitor: bool,
     #[serde(default)]
     pub source_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rotation: Option<MonitorRotation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video: Option<VideoSettings>,
 }
 
 fn read_monitor_crop<'de, D: serde::Deserializer<'de>>(
@@ -253,11 +328,79 @@ pub fn remember_recent(settings: &mut Settings, entry: MediaEntry) {
         .recent_media
         .retain(|old| !old.path.eq_ignore_ascii_case(&entry.path));
     settings.recent_media.insert(0, entry);
-    settings.recent_media.truncate(20);
+    settings.recent_media.truncate(MAX_RECENT_MEDIA);
 }
 
 fn default_slideshow_interval() -> u64 {
     300
+}
+
+fn default_volume() -> u8 {
+    100
+}
+
+fn read_volume<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<u8, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Volume {
+        Signed(i64),
+        Unsigned(u64),
+    }
+    Ok(match Volume::deserialize(deserializer)? {
+        Volume::Signed(value) => value.clamp(0, 100) as u8,
+        Volume::Unsigned(value) => value.min(100) as u8,
+    })
+}
+
+fn is_rotation_image(path: &str) -> bool {
+    Path::new(path).extension().is_some_and(|extension| {
+        ["jpg", "jpeg", "png", "bmp"]
+            .iter()
+            .any(|kind| extension.eq_ignore_ascii_case(kind))
+    })
+}
+
+fn normalize_rotation_paths(paths: &mut Vec<String>, last_path: &mut Option<String>) {
+    paths.retain(|path| is_rotation_image(path));
+    if last_path
+        .as_deref()
+        .is_some_and(|path| !is_rotation_image(path))
+    {
+        *last_path = None;
+    }
+}
+
+fn normalize(settings: &mut Settings) {
+    settings.recent_media.truncate(MAX_RECENT_MEDIA);
+    settings.video.volume = settings.video.volume.min(100);
+    let slideshow = &mut settings.slideshow;
+    slideshow.interval_seconds = slideshow.interval_seconds.clamp(5, 86400);
+    // Keep the current manual image's position when non-images before it are removed.
+    if slideshow.folder.is_none() {
+        slideshow.current_index = slideshow
+            .paths
+            .iter()
+            .take(slideshow.current_index)
+            .filter(|path| is_rotation_image(path))
+            .count();
+    }
+    normalize_rotation_paths(&mut slideshow.paths, &mut slideshow.last_path);
+    if slideshow.folder.is_none() {
+        slideshow.current_index = slideshow
+            .current_index
+            .min(slideshow.paths.len().saturating_sub(1));
+    }
+    for assignment in &mut settings.monitor_assignments {
+        if let Some(video) = &mut assignment.video {
+            video.volume = video.volume.min(100);
+        }
+        if let Some(rotation) = &mut assignment.rotation {
+            normalize_rotation_paths(&mut rotation.paths, &mut rotation.last_path);
+            rotation.interval_seconds = rotation
+                .interval_seconds
+                .map(|seconds| seconds.clamp(5, 86400));
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -265,6 +408,7 @@ pub struct Paths {
     pub data_dir: PathBuf,
     pub config_file: PathBuf,
     pub cache_dir: PathBuf,
+    pub thumb_dir: PathBuf,
     preserve_original: Cell<bool>,
 }
 
@@ -275,6 +419,7 @@ pub fn paths() -> io::Result<Paths> {
     Ok(Paths {
         config_file: data_dir.join(CONFIG_FILE),
         cache_dir: data_dir.join(CACHE_DIRECTORY),
+        thumb_dir: data_dir.join(THUMB_DIRECTORY),
         data_dir,
         preserve_original: Cell::new(false),
     })
@@ -282,6 +427,8 @@ pub fn paths() -> io::Result<Paths> {
 
 pub fn ensure_directories(locations: Paths) -> io::Result<Paths> {
     fs::create_dir_all(&locations.cache_dir)?;
+    // Thumbnail caching is optional; a denied cache directory must not block startup.
+    let _ = fs::create_dir_all(&locations.thumb_dir);
     Ok(locations)
 }
 
@@ -321,13 +468,13 @@ fn load_from(locations: Paths) -> io::Result<(Paths, LoadResult)> {
         ));
     }
     let settings = match serde_json::from_slice::<Settings>(&bytes) {
-        Ok(settings) if settings.version == CONFIG_VERSION || settings.version == 1 => {
+        Ok(settings) if (1..=CONFIG_VERSION).contains(&settings.version) => {
             let mut settings = settings;
             if settings.version != CONFIG_VERSION {
                 locations.preserve_original.set(true);
                 settings.version = CONFIG_VERSION;
             }
-            settings.recent_media.truncate(20);
+            normalize(&mut settings);
             if settings.main_image.is_none() && !settings.per_monitor_images {
                 settings.main_image = settings
                     .current_media
@@ -335,8 +482,6 @@ fn load_from(locations: Paths) -> io::Result<(Paths, LoadResult)> {
                     .filter(|media| media.kind == MediaKind::Image)
                     .map(|media| media.path.clone());
             }
-            settings.slideshow.interval_seconds =
-                settings.slideshow.interval_seconds.clamp(5, 86400);
             settings.user_data_dir = locations.data_dir.to_string_lossy().into_owned();
             settings
         }
@@ -383,6 +528,7 @@ pub fn save(locations: &Paths, settings: &Settings) -> io::Result<()> {
     }
     let mut normalized = settings.clone();
     normalized.version = CONFIG_VERSION;
+    normalize(&mut normalized);
     normalized.user_data_dir = locations.data_dir.to_string_lossy().into_owned();
     let bytes = serde_json::to_vec_pretty(&normalized)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;

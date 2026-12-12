@@ -1,4 +1,4 @@
-use crate::config::SlideshowSettings;
+use crate::config::{MediaEntry, MediaKind, SlideshowSettings};
 use std::{
     path::Path,
     time::{Duration, Instant},
@@ -29,27 +29,57 @@ pub fn candidates(
     current_path: Option<&str>,
     random: &mut u64,
 ) -> Vec<usize> {
-    let current = current_path.and_then(|path| {
-        settings
-            .paths
-            .iter()
-            .position(|p| p.eq_ignore_ascii_case(path))
-    });
-    let count = settings.paths.len();
-    if count == 0 {
+    let entries: Vec<_> = settings
+        .paths
+        .iter()
+        .map(|path| MediaEntry {
+            path: path.clone(),
+            kind: MediaKind::Image,
+        })
+        .collect();
+    next_candidates(
+        &entries,
+        current_path.map(Path::new),
+        settings.random_order,
+        random,
+    )
+}
+
+/// Return indices into the original slice, even when it contains rejected media.
+/// File existence/decoding is checked by the caller immediately before applying.
+pub fn next_candidates(
+    entries: &[MediaEntry],
+    current: Option<&Path>,
+    random: bool,
+    seed: &mut u64,
+) -> Vec<usize> {
+    let eligible: Vec<_> = entries
+        .iter()
+        .enumerate()
+        .filter(|(_, entry)| entry.kind == MediaKind::Image && is_image(Path::new(&entry.path)))
+        .map(|(index, _)| index)
+        .collect();
+    if eligible.is_empty() {
         return Vec::new();
     }
-    let start = current.map_or(0, |index| (index + 1) % count);
-    let mut order: Vec<_> = (0..count).map(|offset| (start + offset) % count).collect();
-    if settings.random_order {
-        let limit = if current.is_some() {
-            count.saturating_sub(1)
-        } else {
-            count
-        };
-        for i in (1..limit).rev() {
-            *random = random.wrapping_mul(6364136223846793005).wrapping_add(1);
-            order.swap(i, (*random >> 32) as usize % (i + 1));
+    let current = current.and_then(|path| {
+        let path = path.to_string_lossy();
+        eligible
+            .iter()
+            .position(|&index| entries[index].path.eq_ignore_ascii_case(&path))
+    });
+    let start = current.map_or(0, |index| (index + 1) % eligible.len());
+    let mut order: Vec<_> = (0..eligible.len())
+        .map(|offset| eligible[(start + offset) % eligible.len()])
+        .collect();
+    if random {
+        // With alternatives available, random mode never repeats the current image.
+        if current.is_some() && order.len() > 1 {
+            order.pop();
+        }
+        for i in (1..order.len()).rev() {
+            *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            order.swap(i, (*seed >> 32) as usize % (i + 1));
         }
     }
     order

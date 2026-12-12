@@ -6,8 +6,11 @@ import argparse
 import os
 import struct
 import tempfile
+import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
 from pathlib import Path
+
+from windows_integrity import LowIntegrityError, verify_file_integrity
 
 MANIFEST = Path(__file__).resolve().parent.parent / "assets/lightshade.manifest"
 
@@ -297,8 +300,64 @@ def read_resource(executable: bytes, resource_type: int, resource_id: int) -> by
 
 
 def verify_embedded_manifest(executable: bytes) -> None:
-    if read_resource(executable, 24, 1) != MANIFEST.read_bytes():
+    manifest = read_resource(executable, 24, 1)
+    if manifest != MANIFEST.read_bytes():
         raise ValueError("Embedded Windows UI/DPI manifest does not match the source.")
+    root = ET.fromstring(manifest)
+    long_path = root.find(
+        "{urn:schemas-microsoft-com:asm.v3}application/"
+        "{urn:schemas-microsoft-com:asm.v3}windowsSettings/"
+        "{http://schemas.microsoft.com/SMI/2016/WindowsSettings}longPathAware"
+    )
+    if long_path is None or (long_path.text or "").strip().lower() != "true":
+        raise ValueError("Windows manifest must enable longPathAware.")
+
+
+def write_verified_executable(data: bytes, destination: Path) -> None:
+    """Publish from a verified same-volume file without changing any directory ACL."""
+    destination = destination.absolute()
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    candidates = [destination.parent]
+    if os.name == "nt":
+        candidates.extend(destination.parent.parents)
+    device = destination.parent.stat().st_dev
+    for directory in candidates:
+        if directory.stat().st_dev != device:
+            continue
+        temporary = None
+        try:
+            try:
+                output = tempfile.NamedTemporaryFile(
+                    prefix=destination.name + ".", suffix=".tmp", dir=directory, delete=False
+                )
+            except PermissionError:
+                if directory == destination.parent:
+                    raise
+                continue
+            with output:
+                temporary = Path(output.name)
+                output.write(data)
+                output.flush()
+                os.fsync(output.fileno())
+            try:
+                verify_file_integrity(temporary)
+            except LowIntegrityError:
+                continue
+            # A same-volume rename retains this file's verified label, unlike
+            # recreating a file in a destination that inherits a Low label.
+            os.replace(temporary, destination)
+            temporary = None
+            verify_file_integrity(destination)
+            if directory != destination.parent:
+                print(f"Published from a normal-integrity temporary file in {directory}")
+            return
+        finally:
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
+    raise LowIntegrityError(
+        "No writable same-volume directory produced a normal-integrity file; "
+        "the existing release was kept. Choose an output on a normal-integrity volume."
+    )
 
 
 def embed_icon(source: Path, destination: Path, icon_path: Path) -> None:
@@ -385,17 +444,7 @@ def embed_icon(source: Path, destination: Path, icon_path: Path) -> None:
     destination.parent.mkdir(parents=True, exist_ok=True)
     verify_embedded_icon(bytes(pe), icon_path)
     verify_embedded_manifest(bytes(pe))
-    temporary = None
-    try:
-        with tempfile.NamedTemporaryFile(prefix=destination.name + '.', suffix='.tmp', dir=destination.parent, delete=False) as output:
-            temporary = Path(output.name)
-            output.write(pe)
-            output.flush()
-            os.fsync(output.fileno())
-        os.replace(temporary, destination)
-    finally:
-        if temporary is not None:
-            temporary.unlink(missing_ok=True)
+    write_verified_executable(bytes(pe), destination)
 
 
 def main() -> None:

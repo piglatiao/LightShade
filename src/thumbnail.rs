@@ -1,9 +1,11 @@
+pub use crate::thumbs::FailureKind;
 use crate::{
     picture::{Picture, fit_inside},
     slideshow,
+    thumbs::{Cache, Identity},
 };
 use std::{
-    collections::{HashSet, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     io,
     os::windows::ffi::OsStrExt,
     path::{Path, PathBuf},
@@ -17,73 +19,261 @@ use windows::{
         Graphics::Gdi::{COLOR_BACKGROUND, GetSysColor},
         Media::MediaFoundation::*,
         System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize},
-        UI::{Shell::DWPOS_FIT, WindowsAndMessaging::PostMessageW},
+        UI::WindowsAndMessaging::PostMessageW,
     },
     core::{Interface, PCWSTR, Result},
 };
-
 const PREVIEW_WIDTH: u32 = 640;
 const PREVIEW_HEIGHT: u32 = 480;
 const OUTSTANDING_LIMIT: usize = 48;
+// At most one decoded pixel allocation waits for the UI (2560² BGRA at most).
+const READY_LIMIT: usize = 2560 * 2560 * 4;
 const VIDEO_BACKGROUND: COLORREF = COLORREF(0);
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum ThumbPurpose {
+    Card,
+    SelectedPreview,
+    CropInspect,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ThumbJob {
+    pub path: PathBuf,
+    pub size: (u32, u32),
+    pub purpose: ThumbPurpose,
+}
+impl ThumbJob {
+    pub fn card(path: PathBuf) -> Self {
+        Self {
+            path,
+            size: (640, 480),
+            purpose: ThumbPurpose::Card,
+        }
+    }
+    fn normalized(mut self) -> Self {
+        if self.purpose == ThumbPurpose::Card {
+            self.size = (640, 480);
+            return self;
+        }
+        let video = self
+            .path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("mp4"));
+        let limit = if video {
+            1920
+        } else if self.purpose == ThumbPurpose::CropInspect {
+            2048
+        } else {
+            2560
+        };
+        let (width, height) = (self.size.0.max(1), self.size.1.max(1));
+        let edge = width.max(height).max(limit);
+        self.size = (
+            ((u64::from(width) * u64::from(limit)) / u64::from(edge)).max(1) as u32,
+            ((u64::from(height) * u64::from(limit)) / u64::from(edge)).max(1) as u32,
+        );
+        self
+    }
+    fn key(&self) -> (PathBuf, (u32, u32)) {
+        (self.path.clone(), self.size)
+    }
+    fn max_bytes(&self) -> usize {
+        self.size.0 as usize * self.size.1 as usize * 4
+    }
+}
+pub struct ThumbResult {
+    pub job: ThumbJob,
+    pub picture: Option<Picture>,
+    pub failure: Option<FailureKind>,
+    pub source_stamp: Option<(u64, std::time::SystemTime)>,
+}
 #[derive(Default)]
 struct Jobs {
-    pending: VecDeque<PathBuf>,
-    outstanding: HashSet<PathBuf>,
-    ready: Vec<(PathBuf, Option<Picture>)>,
+    pending: VecDeque<ThumbJob>,
+    outstanding: HashSet<(PathBuf, (u32, u32))>,
+    subscribers: HashMap<(PathBuf, (u32, u32)), Vec<ThumbJob>>,
+    ready: Vec<ThumbResult>,
+    ready_bytes: usize,
+    latest_preview: Option<ThumbJob>,
+    inflight: Option<ThumbJob>,
     closed: bool,
 }
-
+impl Jobs {
+    fn select_preview(&mut self, job: &ThumbJob) {
+        if self.latest_preview.as_ref() == Some(job) {
+            return;
+        }
+        self.latest_preview = Some(job.clone());
+        self.subscribers.retain(|_, requests| {
+            requests.retain(|request| request.purpose == ThumbPurpose::Card || request == job);
+            !requests.is_empty()
+        });
+        self.pending
+            .retain(|pending| self.subscribers.contains_key(&pending.key()));
+        for pending in &mut self.pending {
+            // Keep a valid card subscriber when its former HD decode is superseded.
+            if let Some(request) = self
+                .subscribers
+                .get(&pending.key())
+                .and_then(|requests| requests.iter().max_by_key(|request| request.purpose))
+            {
+                *pending = request.clone();
+            }
+        }
+        self.ready
+            .retain(|result| result.job.purpose == ThumbPurpose::Card || result.job == *job);
+        let mut allocations = HashSet::new();
+        self.ready_bytes = self
+            .ready
+            .iter()
+            .filter(|result| allocations.insert(result.job.key()))
+            .map(|result| result.picture.as_ref().map_or(0, Picture::pixel_bytes))
+            .sum();
+        self.outstanding.retain(|key| {
+            self.subscribers.contains_key(key)
+                || self.ready.iter().any(|result| result.job.key() == *key)
+                || self.inflight.as_ref().is_some_and(|job| job.key() == *key)
+        });
+    }
+    fn finish(
+        &mut self,
+        job: &ThumbJob,
+        picture: Option<Picture>,
+        failure: Option<FailureKind>,
+        source_stamp: Option<(u64, std::time::SystemTime)>,
+    ) -> bool {
+        self.inflight = None;
+        let requests = self.subscribers.remove(&job.key()).unwrap_or_default();
+        if requests.is_empty() {
+            self.outstanding.remove(&job.key());
+            return false;
+        }
+        let notify = self.ready.is_empty();
+        // All purpose subscribers below share the same Arc, counted once.
+        self.ready_bytes += picture.as_ref().map_or(0, Picture::pixel_bytes);
+        for request in requests {
+            self.ready.push(ThumbResult {
+                job: request,
+                picture: picture.clone(),
+                failure,
+                source_stamp,
+            });
+        }
+        debug_assert!(self.ready_bytes <= READY_LIMIT);
+        notify
+    }
+}
 type SharedJobs = Arc<(Mutex<Jobs>, Condvar)>;
-
 pub struct Worker {
     jobs: SharedJobs,
 }
-
 impl Worker {
     pub fn new(owner: HWND) -> io::Result<Self> {
+        let directory = std::env::var_os("LOCALAPPDATA")
+            .map(|path| PathBuf::from(path).join("LightShade").join("thumbs"));
+        Self::start(owner, directory)
+    }
+    pub fn with_cache(owner: HWND, directory: PathBuf) -> io::Result<Self> {
+        Self::start(owner, Some(directory))
+    }
+    fn start(owner: HWND, directory: Option<PathBuf>) -> io::Result<Self> {
         let jobs = SharedJobs::default();
         let worker_jobs = Arc::clone(&jobs);
         let owner = owner.0 as usize;
         thread::Builder::new()
             .name("wallpaper-thumbnails".into())
-            .spawn(move || {
-                decode_loop(owner, worker_jobs);
-            })?;
+            .spawn(move || decode_loop(owner, worker_jobs, directory))?;
         Ok(Self { jobs })
     }
-
-    /// Returns false if the caller should retry after draining completed jobs.
+    /// False means retry after draining completed jobs.
     pub fn request(&self, path: PathBuf) -> bool {
+        self.request_job(ThumbJob::card(path))
+    }
+    pub fn request_job(&self, job: ThumbJob) -> bool {
+        let job = job.normalized();
         let (lock, changed) = &*self.jobs;
         let mut jobs = lock.lock().unwrap_or_else(|error| error.into_inner());
-        if jobs.outstanding.contains(&path) {
-            return true;
-        }
-        if jobs.closed || jobs.outstanding.len() >= OUTSTANDING_LIMIT {
+        if jobs.closed {
             return false;
         }
-        jobs.outstanding.insert(path.clone());
-        jobs.pending.push_back(path);
+        if job.purpose != ThumbPurpose::Card {
+            jobs.select_preview(&job);
+            changed.notify_one();
+        }
+        if jobs.outstanding.contains(&job.key()) {
+            if let Some(index) = jobs
+                .ready
+                .iter()
+                .position(|result| result.job.key() == job.key())
+            {
+                if !jobs.ready.iter().any(|result| {
+                    result.job.key() == job.key() && result.job.purpose == job.purpose
+                }) {
+                    let picture = jobs.ready[index].picture.clone();
+                    let failure = jobs.ready[index].failure;
+                    let source_stamp = jobs.ready[index].source_stamp;
+                    jobs.ready.push(ThumbResult {
+                        job,
+                        picture,
+                        failure,
+                        source_stamp,
+                    });
+                }
+                return true;
+            }
+            {
+                let requests = jobs.subscribers.entry(job.key()).or_default();
+                if !requests
+                    .iter()
+                    .any(|request| request.purpose == job.purpose)
+                {
+                    requests.push(job.clone());
+                }
+            }
+            // A queued card can be promoted without scheduling another decode.
+            if let Some(index) = jobs
+                .pending
+                .iter()
+                .position(|pending| pending.key() == job.key() && pending.purpose < job.purpose)
+            {
+                jobs.pending.remove(index);
+            } else {
+                return true;
+            }
+        } else {
+            if job.purpose == ThumbPurpose::Card && jobs.outstanding.len() >= OUTSTANDING_LIMIT {
+                return false;
+            }
+            jobs.outstanding.insert(job.key());
+            jobs.subscribers.insert(job.key(), vec![job.clone()]);
+        }
+        let index = jobs
+            .pending
+            .iter()
+            .position(|pending| pending.purpose < job.purpose)
+            .unwrap_or(jobs.pending.len());
+        jobs.pending.insert(index, job);
         changed.notify_one();
         true
     }
-
-    pub fn take(&self) -> Vec<(PathBuf, Option<Picture>)> {
-        let mut jobs = self
-            .jobs
-            .0
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
+    pub fn take_jobs(&self) -> Vec<ThumbResult> {
+        let (lock, changed) = &*self.jobs;
+        let mut jobs = lock.lock().unwrap_or_else(|error| error.into_inner());
         let ready = std::mem::take(&mut jobs.ready);
-        for (path, _) in &ready {
-            jobs.outstanding.remove(path);
+        jobs.ready_bytes = 0;
+        for result in &ready {
+            jobs.outstanding.remove(&result.job.key());
         }
+        changed.notify_one();
         ready
     }
+    pub fn take(&self) -> Vec<(PathBuf, Option<Picture>)> {
+        self.take_jobs()
+            .into_iter()
+            .map(|result| (result.job.path, result.picture))
+            .collect()
+    }
 }
-
 impl Drop for Worker {
     fn drop(&mut self) {
         let (lock, changed) = &*self.jobs;
@@ -91,12 +281,12 @@ impl Drop for Worker {
         jobs.closed = true;
         jobs.pending.clear();
         jobs.ready.clear();
+        jobs.outstanding.clear();
+        jobs.subscribers.clear();
         changed.notify_one();
     }
 }
-
 struct Apartment;
-
 impl Apartment {
     fn start() -> Result<Self> {
         unsafe {
@@ -105,7 +295,6 @@ impl Apartment {
         Ok(Self)
     }
 }
-
 impl Drop for Apartment {
     fn drop(&mut self) {
         unsafe {
@@ -113,30 +302,42 @@ impl Drop for Apartment {
         }
     }
 }
-
-fn decode_loop(owner: usize, shared: SharedJobs) {
+fn decode_loop(owner: usize, shared: SharedJobs, directory: Option<PathBuf>) {
     let apartment = Apartment::start();
+    let mut cache = Cache::new(directory);
     let (lock, changed) = &*shared;
     loop {
-        let path = {
+        let job = {
             let jobs = lock.lock().unwrap_or_else(|error| error.into_inner());
             let mut jobs = changed
-                .wait_while(jobs, |jobs| jobs.pending.is_empty() && !jobs.closed)
+                .wait_while(jobs, |jobs| {
+                    !jobs.closed && (jobs.pending.is_empty() || !jobs.ready.is_empty())
+                })
                 .unwrap_or_else(|error| error.into_inner());
             if jobs.closed {
                 return;
             }
-            jobs.pending.pop_front().expect("a thumbnail request")
+            let job = jobs.pending.pop_front().expect("a thumbnail request");
+            jobs.inflight = Some(job.clone());
+            job
         };
-        let thumbnail = apartment.as_ref().ok().and_then(|_| decode(&path).ok());
+        let (decoded, source_stamp) = with_source_stamp(&job.path, || {
+            if apartment.is_ok() {
+                decode(&job, &mut cache)
+            } else {
+                Err(FailureKind::Decode)
+            }
+        });
+        let (picture, failure) = match decoded {
+            Ok(picture) => (Some(picture), None),
+            Err(error) => (None, Some(error)),
+        };
         let mut jobs = lock.lock().unwrap_or_else(|error| error.into_inner());
         if jobs.closed {
             return;
         }
-        let notify = jobs.ready.is_empty();
-        jobs.ready.push((path, thumbnail));
+        let notify = jobs.finish(&job, picture, failure, source_stamp);
         if notify {
-            // Only post a notification. The data stays in the shared queue.
             unsafe {
                 let _ = PostMessageW(
                     Some(HWND(owner as _)),
@@ -148,19 +349,71 @@ fn decode_loop(owner: usize, shared: SharedJobs) {
         }
     }
 }
-
-fn decode(path: &Path) -> Result<Picture> {
-    if slideshow::is_image(path) {
-        let background = COLORREF(unsafe { GetSysColor(COLOR_BACKGROUND) });
-        Picture::load(path, (PREVIEW_WIDTH, PREVIEW_HEIGHT), DWPOS_FIT, background)
-    } else if path
-        .extension()
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("mp4"))
-    {
-        video_frame(path)
+fn source_stamp(path: &Path) -> Option<(u64, std::time::SystemTime)> {
+    let metadata = path.metadata().ok()?;
+    Some((metadata.len(), metadata.modified().ok()?))
+}
+fn with_source_stamp(
+    path: &Path,
+    decode: impl FnOnce() -> std::result::Result<Picture, FailureKind>,
+) -> (
+    std::result::Result<Picture, FailureKind>,
+    Option<(u64, std::time::SystemTime)>,
+) {
+    let stamp = source_stamp(path);
+    let decoded = decode();
+    let decoded = if source_stamp(path) != stamp {
+        Err(FailureKind::Changed)
     } else {
-        Err(E_INVALIDARG.into())
+        decoded
+    };
+    (decoded, stamp)
+}
+fn decode(job: &ThumbJob, cache: &mut Cache) -> std::result::Result<Picture, FailureKind> {
+    if let Some(failure) = cache.failure(&job.path) {
+        return Err(failure);
     }
+    let video = job
+        .path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("mp4"));
+    let background = if video {
+        VIDEO_BACKGROUND
+    } else {
+        COLORREF(unsafe { GetSysColor(COLOR_BACKGROUND) })
+    };
+    let result = (|| {
+        if !video && !slideshow::is_image(&job.path) {
+            return Err(FailureKind::Unsupported);
+        }
+        let identity = Identity::new(&job.path, job.size, job.purpose as u8, background)
+            .map_err(|e| FailureKind::from_io(&e))?;
+        if let Some(picture) = cache.get(&identity) {
+            return Ok(picture);
+        }
+        let picture = if video {
+            video_frame_sized(&job.path, job.size)
+        } else {
+            Picture::load_preview(
+                &job.path,
+                job.size,
+                background,
+                job.purpose != ThumbPurpose::Card,
+            )
+        }
+        .map_err(|error| FailureKind::from_decode(&error))?;
+        let current = Identity::new(&job.path, job.size, job.purpose as u8, background)
+            .map_err(|e| FailureKind::from_io(&e))?;
+        if current != identity {
+            return Err(FailureKind::Changed);
+        }
+        cache.put(identity, &picture);
+        Ok(picture)
+    })();
+    if let Err(kind) = result {
+        cache.failed(job.path.clone(), kind);
+    }
+    result
 }
 
 struct MediaFoundation;
@@ -173,6 +426,9 @@ impl Drop for MediaFoundation {
 }
 
 pub(crate) fn video_frame(path: &Path) -> Result<Picture> {
+    video_frame_sized(path, (PREVIEW_WIDTH, PREVIEW_HEIGHT))
+}
+fn video_frame_sized(path: &Path, target: (u32, u32)) -> Result<Picture> {
     if !path.is_file() {
         return Err(E_FAIL.into());
     }
@@ -185,6 +441,17 @@ pub(crate) fn video_frame(path: &Path) -> Result<Picture> {
         let attributes = attributes.ok_or(E_UNEXPECTED)?;
         attributes.SetUINT32(&MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, 1)?;
         let reader = MFCreateSourceReaderFromURL(PCWSTR(wide.as_ptr()), &attributes)?;
+        let duration = reader
+            .GetPresentationAttribute(MF_SOURCE_READER_MEDIASOURCE.0 as u32, &MF_PD_DURATION)
+            .ok()
+            .and_then(|mut value| {
+                use windows::Win32::System::Com::StructuredStorage::{
+                    PropVariantClear, PropVariantToUInt64,
+                };
+                let duration = PropVariantToUInt64(&value).ok();
+                let _ = PropVariantClear(&mut value);
+                duration
+            });
         let stream = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
         let native = reader.GetNativeMediaType(stream, 0)?;
         let (width, height) = dimensions(&native)?;
@@ -213,7 +480,16 @@ pub(crate) fn video_frame(path: &Path) -> Result<Picture> {
                     .or_else(|_| native.GetUINT64(&MF_MT_PIXEL_ASPECT_RATIO))
                     .unwrap_or(1_u64 << 32 | 1);
                 let buffer = sample.ConvertToContiguousBuffer()?;
-                return read_buffer(&buffer, &current, (width, height), rotation, pixel_aspect);
+                let mut picture = read_buffer(
+                    &buffer,
+                    &current,
+                    (width, height),
+                    rotation,
+                    pixel_aspect,
+                    target,
+                )?;
+                picture.set_duration_100ns(duration);
+                return Ok(picture);
             }
             if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
                 break;
@@ -247,6 +523,7 @@ fn read_buffer(
     size: (u32, u32),
     rotation: u32,
     pixel_aspect: u64,
+    target: (u32, u32),
 ) -> Result<Picture> {
     unsafe {
         if let Ok(surface) = buffer.cast::<IMF2DBuffer2>() {
@@ -267,7 +544,7 @@ fn read_buffer(
                         .checked_sub(start as usize)
                         .ok_or(E_INVALIDARG)?;
                     let bytes = locked_bytes(start, length)?;
-                    sample_thumbnail(bytes, offset, pitch, size, rotation, pixel_aspect)
+                    sample_thumbnail(bytes, offset, pitch, size, rotation, pixel_aspect, target)
                 })();
                 surface.Unlock2D()?;
                 return result;
@@ -288,7 +565,7 @@ fn read_buffer(
             } else {
                 0
             };
-            sample_thumbnail(bytes, top, pitch, size, rotation, pixel_aspect)
+            sample_thumbnail(bytes, top, pitch, size, rotation, pixel_aspect, target)
         })();
         buffer.Unlock()?;
         result
@@ -310,6 +587,7 @@ fn sample_thumbnail(
     (width, height): (u32, u32),
     rotation: u32,
     pixel_aspect: u64,
+    target: (u32, u32),
 ) -> Result<Picture> {
     check_frame_size(width, height)?;
     let row_width = width as usize * 4;
@@ -330,7 +608,7 @@ fn sample_thumbnail(
         _ => (width, height, (display_width, height)),
     };
     let fitted = fit_inside(
-        (PREVIEW_WIDTH as i32, PREVIEW_HEIGHT as i32),
+        (target.0 as i32, target.1 as i32),
         (display_size.0 as i32, display_size.1 as i32),
     );
     let out_width = fitted.Width as u32;

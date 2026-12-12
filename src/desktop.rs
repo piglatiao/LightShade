@@ -3,7 +3,8 @@ use windows::Win32::Foundation::{
     LRESULT, POINT, RECT, WPARAM,
 };
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, EndPaint, GetMonitorInfoW, HDC, MONITOR_DEFAULTTOPRIMARY, MONITORINFO,
+    BeginPaint, COLOR_BACKGROUND, CreateSolidBrush, DeleteObject, EndPaint, FillRect,
+    GetMonitorInfoW, GetSysColor, HDC, InvalidateRect, MONITOR_DEFAULTTOPRIMARY, MONITORINFO,
     MonitorFromPoint, PAINTSTRUCT, ScreenToClient, UpdateWindow,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -14,6 +15,10 @@ use crate::picture::Picture;
 
 const CLASS: PCWSTR = w!("LightShade.VideoHost");
 const RAISE_DESKTOP: u32 = 0x052c;
+
+pub fn background_color() -> COLORREF {
+    COLORREF(unsafe { GetSysColor(COLOR_BACKGROUND) })
+}
 
 struct DesktopLayer {
     parent: HWND,
@@ -134,6 +139,7 @@ impl DesktopWindow {
             let instance = HINSTANCE(module.0);
             let class = WNDCLASSW {
                 lpfnWndProc: Some(window_proc),
+                cbWndExtra: size_of::<isize>() as i32,
                 hInstance: instance,
                 lpszClassName: CLASS,
                 ..Default::default()
@@ -167,6 +173,7 @@ impl DesktopWindow {
                 visible: std::cell::Cell::new(visible),
                 bounds,
             };
+            window.set_background(background_color());
             if let Some(picture) = window.picture.as_deref() {
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, std::ptr::from_ref(picture) as isize);
             }
@@ -184,6 +191,17 @@ impl DesktopWindow {
 
     pub fn hwnd(&self) -> HWND {
         self.hwnd
+    }
+
+    pub fn background(&self) -> COLORREF {
+        COLORREF(unsafe { GetWindowLongPtrW(self.hwnd, WINDOW_LONG_PTR_INDEX(0)) } as u32)
+    }
+
+    pub fn set_background(&self, color: COLORREF) {
+        unsafe {
+            SetWindowLongPtrW(self.hwnd, WINDOW_LONG_PTR_INDEX(0), color.0 as isize);
+            let _ = InvalidateRect(Some(self.hwnd), None, true);
+        }
     }
 
     pub fn show(&self) -> Result<()> {
@@ -258,19 +276,28 @@ unsafe extern "system" fn window_proc(
     match message {
         WM_NCHITTEST => LRESULT(HTTRANSPARENT as isize),
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
-        WM_ERASEBKGND => LRESULT(1),
+        WM_ERASEBKGND => unsafe {
+            if GetWindowLongPtrW(hwnd, GWLP_USERDATA) == 0 {
+                paint_background(hwnd, HDC(wparam.0 as _));
+            }
+            LRESULT(1)
+        },
         WM_PAINT | WM_PRINTCLIENT => unsafe {
             let picture = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const Picture;
-            let Some(picture) = picture.as_ref() else {
-                return DefWindowProcW(hwnd, message, wparam, lparam);
+            let paint_content = |dc| {
+                if let Some(picture) = picture.as_ref() {
+                    picture.paint(dc);
+                } else {
+                    paint_background(hwnd, dc);
+                }
             };
             if message == WM_PRINTCLIENT {
-                picture.paint(HDC(wparam.0 as _));
+                paint_content(HDC(wparam.0 as _));
             } else {
                 let mut paint = PAINTSTRUCT::default();
                 let dc = BeginPaint(hwnd, &mut paint);
                 if !dc.is_invalid() {
-                    picture.paint(dc);
+                    paint_content(dc);
                 }
                 let _ = EndPaint(hwnd, &paint);
             }
@@ -281,6 +308,21 @@ unsafe extern "system" fn window_proc(
             DefWindowProcW(hwnd, message, wparam, lparam)
         },
         _ => unsafe { DefWindowProcW(hwnd, message, wparam, lparam) },
+    }
+}
+
+fn paint_background(hwnd: HWND, dc: HDC) {
+    unsafe {
+        let mut client = RECT::default();
+        if dc.is_invalid() || GetClientRect(hwnd, &mut client).is_err() {
+            return;
+        }
+        let color = COLORREF(GetWindowLongPtrW(hwnd, WINDOW_LONG_PTR_INDEX(0)) as u32);
+        let brush = CreateSolidBrush(color);
+        if !brush.is_invalid() {
+            let _ = FillRect(dc, &client, brush);
+            let _ = DeleteObject(brush.into());
+        }
     }
 }
 

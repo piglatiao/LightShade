@@ -5,7 +5,10 @@ use std::{
     os::windows::ffi::OsStrExt,
     path::{Path, PathBuf},
     ptr,
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 use windows::{
     Win32::{
@@ -27,12 +30,14 @@ const MAX_PREVIEW_BYTES: u32 = 64 * 1024 * 1024;
 const MAX_SOURCE_PIXELS: u64 = 64_000_000;
 static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
+#[derive(Clone)]
 pub struct Picture {
-    pixels: Vec<u8>,
+    pixels: Arc<Vec<u8>>,
     info: BITMAPINFO,
     screen: RECT,
     destination: WICRect,
     source_size: (u32, u32),
+    duration_100ns: Option<u64>,
     background: COLORREF,
 }
 impl Picture {
@@ -49,7 +54,7 @@ impl Picture {
         check_source_size(source_size.0, source_size.1)?;
         let (width, height) = (size.0 as i32, size.1 as i32);
         Ok(Self {
-            pixels,
+            pixels: pixels.into(),
             info: bitmap_info(width, height),
             screen: RECT {
                 right: width,
@@ -62,6 +67,7 @@ impl Picture {
                 ..Default::default()
             },
             source_size,
+            duration_100ns: None,
             background,
         })
     }
@@ -79,6 +85,25 @@ impl Picture {
         position: DESKTOP_WALLPAPER_POSITION,
         crop: Option<CropRect>,
         background: COLORREF,
+    ) -> Result<Self> {
+        Self::render_quality(path, size, position, crop, background, false)
+    }
+    /// Decode a source-aligned preview; selected/crop previews use WIC high quality cubic.
+    pub fn load_preview(
+        path: &Path,
+        size: (u32, u32),
+        background: COLORREF,
+        high_quality: bool,
+    ) -> Result<Self> {
+        Self::render_quality(path, size, DWPOS_FIT, None, background, high_quality)
+    }
+    fn render_quality(
+        path: &Path,
+        size: (u32, u32),
+        position: DESKTOP_WALLPAPER_POSITION,
+        crop: Option<CropRect>,
+        background: COLORREF,
+        high_quality: bool,
     ) -> Result<Self> {
         if !matches!(position, DWPOS_FILL | DWPOS_FIT | DWPOS_STRETCH) {
             return Err(E_INVALIDARG.into());
@@ -151,7 +176,11 @@ impl Picture {
                     &source,
                     destination.Width as u32,
                     destination.Height as u32,
-                    WICBitmapInterpolationModeFant,
+                    if high_quality {
+                        WICBitmapInterpolationModeHighQualityCubic
+                    } else {
+                        WICBitmapInterpolationModeFant
+                    },
                 )?;
                 source = scaler.cast()?;
             }
@@ -173,13 +202,100 @@ impl Picture {
             converter.CopyPixels(ptr::null(), destination.Width as u32 * 4, &mut pixels)?;
             composite_background(&mut pixels, background);
             Ok(Self {
-                pixels,
+                pixels: pixels.into(),
                 info: bitmap_info(destination.Width, destination.Height),
                 screen,
                 destination,
                 source_size,
+                duration_100ns: None,
                 background,
             })
+        }
+    }
+    pub fn preview_size(&self) -> (u32, u32) {
+        (
+            self.destination.Width as u32,
+            self.destination.Height as u32,
+        )
+    }
+    pub fn duration_100ns(&self) -> Option<u64> {
+        self.duration_100ns
+    }
+    pub(crate) fn set_duration_100ns(&mut self, duration: Option<u64>) {
+        self.duration_100ns = duration;
+    }
+    pub fn pixel_bytes(&self) -> usize {
+        self.pixels.len()
+    }
+    pub(crate) fn restore_source_size(&mut self, size: (u32, u32)) -> Result<()> {
+        check_source_size(size.0, size.1)?;
+        self.source_size = size;
+        Ok(())
+    }
+    /// Cache only the fitted pixels, without desktop background margins.
+    pub(crate) fn write_jpeg(&self, path: &Path) -> Result<()> {
+        use windows::Win32::System::Com::StructuredStorage::PROPBAG2;
+        use windows::core::PWSTR;
+        unsafe {
+            let factory: IWICImagingFactory =
+                CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
+            let stream = factory.CreateStream()?;
+            let wide = wide_path(path);
+            stream.InitializeFromFilename(PCWSTR(wide.as_ptr()), GENERIC_WRITE.0)?;
+            let encoder = factory.CreateEncoder(&GUID_ContainerFormatJpeg, ptr::null())?;
+            encoder.Initialize(&stream, WICBitmapEncoderNoCache)?;
+            let (mut frame, mut options) = (None, None);
+            encoder.CreateNewFrame(&mut frame, &mut options)?;
+            let mut name: Vec<u16> = "ImageQuality".encode_utf16().chain([0]).collect();
+            let property = PROPBAG2 {
+                pstrName: PWSTR(name.as_mut_ptr()),
+                ..Default::default()
+            };
+            // VT_R4 is a scalar VARIANT. Calling its COM ABI avoids enabling all Ole
+            // bindings just for IPropertyBag2::Write (gated by windows-rs).
+            #[repr(C)]
+            struct FloatVariant {
+                vt: u16,
+                reserved: [u16; 3],
+                value: [usize; 2],
+            }
+            #[repr(C)]
+            struct PropertyBagVtable {
+                base: windows::core::IUnknown_Vtbl,
+                read: usize,
+                write: unsafe extern "system" fn(
+                    *mut std::ffi::c_void,
+                    u32,
+                    *const PROPBAG2,
+                    *const FloatVariant,
+                ) -> windows::core::HRESULT,
+            }
+            let quality = FloatVariant {
+                vt: 4,
+                reserved: [0; 3],
+                value: [0.8_f32.to_bits() as usize, 0],
+            };
+            let raw = options.as_ref().ok_or(E_FAIL)?.as_raw();
+            let vtable = *(raw as *const *const PropertyBagVtable);
+            ((*vtable).write)(raw, 1, &property, &quality).ok()?;
+            let frame = frame.ok_or(E_FAIL)?;
+            frame.Initialize(options.as_ref())?;
+            let (width, height) = self.preview_size();
+            frame.SetSize(width, height)?;
+            let mut format = GUID_WICPixelFormat24bppBGR;
+            frame.SetPixelFormat(&mut format)?;
+            if format != GUID_WICPixelFormat24bppBGR {
+                return Err(E_FAIL.into());
+            }
+            let mut row = vec![0u8; width as usize * 3];
+            for pixels in self.pixels.chunks_exact(width as usize * 4) {
+                for (out, pixel) in row.chunks_exact_mut(3).zip(pixels.chunks_exact(4)) {
+                    out.copy_from_slice(&pixel[..3]);
+                }
+                frame.WritePixels(1, width * 3, &row)?;
+            }
+            frame.Commit()?;
+            encoder.Commit()
         }
     }
     pub fn source_size(&self) -> (u32, u32) {

@@ -17,6 +17,7 @@ struct Ownership {
 pub struct Cleanup {
     pub removed: usize,
     pub retained: usize,
+    pub freed_bytes: u64,
     pub failures: Vec<String>,
 }
 fn marker(path: &Path) -> PathBuf {
@@ -163,10 +164,18 @@ pub fn clean(directory: &Path, protected: &[PathBuf]) -> io::Result<Cleanup> {
             result.retained += 1;
             continue;
         }
+        let bytes = fs::metadata(&path).map_or(0, |meta| meta.len());
+        let sidecar_bytes = fs::metadata(&sidecar).map_or(0, |meta| meta.len());
         match fs::remove_file(&path) {
             Ok(()) => {
                 result.removed += 1;
-                let _ = fs::remove_file(&sidecar);
+                result.freed_bytes = result.freed_bytes.saturating_add(bytes);
+                match fs::remove_file(&sidecar) {
+                    Ok(()) => result.freed_bytes = result.freed_bytes.saturating_add(sidecar_bytes),
+                    Err(error) => result
+                        .failures
+                        .push(format!("{}：{error}", sidecar.display())),
+                }
             }
             Err(e) => result.failures.push(format!("{}：{e}", path.display())),
         }

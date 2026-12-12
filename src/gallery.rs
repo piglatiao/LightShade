@@ -1,11 +1,12 @@
 use crate::{
     config::{
-        CropRect, ImageDisplayMode, ImageSettings, MediaEntry, MediaKind, Settings, VideoTarget,
+        CropRect, ImageDisplayMode, ImageSettings, MediaEntry, MediaKind, Settings,
+        VideoDisplayMode, VideoTarget,
     },
     image_assignment,
     monitors::{self, Monitor},
     picture::{self, Picture},
-    thumbnail::Worker,
+    thumbnail::{FailureKind, ThumbJob, ThumbPurpose, Worker},
 };
 use std::{
     cell::RefCell,
@@ -32,7 +33,7 @@ use windows::{
             Shell::{
                 DESKTOP_WALLPAPER_POSITION, DWPOS_FILL, DWPOS_FIT, DWPOS_STRETCH, DefSubclassProc,
                 DragAcceptFiles, DragFinish, DragQueryFileW, HDROP, RemoveWindowSubclass,
-                SetWindowSubclass,
+                SetWindowSubclass, ShellExecuteW,
             },
             WindowsAndMessaging::*,
         },
@@ -59,11 +60,19 @@ const TARGET_LABEL: u32 = 515;
 const MODE_LABEL: u32 = 516;
 const REMOVE: u32 = 517;
 const CLEAR: u32 = 518;
+const IMPORT_FOLDER: u32 = 519;
+const VOLUME: u32 = 520;
+const AUDIO: u32 = 521;
+const RELINK: u32 = 522;
+const CLEAR_INVALID: u32 = 523;
+const SHOW_IN_EXPLORER: u32 = 524;
 const CARD_FIRST: u32 = 550;
 const MONITOR_FIRST: u32 = 570;
 const MAX_CARDS: usize = 6;
 const MONITOR_CARDS: usize = 3;
 const HOVER_MESSAGE: u32 = WM_APP + 1;
+const OPEN_MEDIA_MESSAGE: u32 = WM_APP + 2;
+const HOVER_TIMER: usize = 2;
 const CANVAS: COLORREF = COLORREF(0xF6F7F5);
 const PANEL: COLORREF = COLORREF(0xFFFFFF);
 const TEXT: COLORREF = COLORREF(0x242618);
@@ -84,16 +93,22 @@ pub struct Selection {
     pub crop_lock: bool,
     pub mute: bool,
     pub looping: bool,
+    pub video_mode: VideoDisplayMode,
+    pub volume: u8,
+    pub audio_monitor: Option<String>,
 }
 
 pub enum Action {
     Import,
+    ImportFolder,
     Drop(Vec<PathBuf>),
     Apply(Selection),
     Crop(Selection),
     AddToSlideshow(PathBuf),
     RemoveRecent(PathBuf),
     ClearRecent,
+    Relink(PathBuf),
+    ClearInvalid,
     Slideshow,
     Settings,
     Close,
@@ -165,11 +180,30 @@ struct State {
     page_size: usize,
     details: bool,
     message: String,
+    importing: bool,
     pan: Option<Pan>,
     hovered: Option<u32>,
+    hover_preview: Option<HoverPreview>,
+    main_video: Option<MainVideo>,
     actions: Vec<Action>,
     worker: Option<Worker>,
     thumbnails: HashMap<PathBuf, Option<Picture>>,
+    selected_preview: Option<(ThumbJob, Option<Picture>)>,
+    failures: HashMap<PathBuf, FailureKind>,
+    failure_times: HashMap<PathBuf, std::time::Instant>,
+    source_stamps: HashMap<PathBuf, Option<(u64, std::time::SystemTime)>>,
+}
+
+struct MainVideo {
+    path: PathBuf,
+    stamp: Option<(u64, std::time::SystemTime)>,
+    surface: Option<crate::media_surface::VideoSurface>,
+}
+
+struct HoverPreview {
+    id: u32,
+    path: PathBuf,
+    surface: crate::media_surface::VideoSurface,
 }
 
 struct Pan {
@@ -182,6 +216,7 @@ impl Gallery {
     pub fn open(owner: HWND, settings: &Settings) -> Result<Self> {
         let instance = unsafe { GetModuleHandleW(None)? };
         let class = WNDCLASSW {
+            style: CS_DBLCLKS,
             lpfnWndProc: Some(window_proc),
             hInstance: instance.into(),
             hCursor: unsafe { LoadCursorW(None, IDC_ARROW)? },
@@ -235,11 +270,18 @@ impl Gallery {
                 page_size: 4,
                 details: false,
                 message: String::new(),
+                importing: false,
                 pan: None,
                 hovered: None,
+                hover_preview: None,
+                main_video: None,
                 actions: Vec::new(),
                 worker: Worker::new(hwnd).ok(),
                 thumbnails: HashMap::new(),
+                selected_preview: None,
+                failures: HashMap::new(),
+                failure_times: HashMap::new(),
+                source_stamps: HashMap::new(),
             })),
         };
         unsafe {
@@ -251,6 +293,9 @@ impl Gallery {
             DragAcceptFiles(hwnd, true);
         }
         create_controls(hwnd, instance.into())?;
+        unsafe {
+            SetTimer(Some(hwnd), 1, 1_000, None);
+        }
         {
             let mut state = gallery.state.borrow_mut();
             state.rebuild_recent();
@@ -341,6 +386,17 @@ impl Gallery {
         }
     }
 
+    pub fn invalidate_sources(&mut self) {
+        let mut state = self.state.borrow_mut();
+        state.stop_hover_preview(self.hwnd);
+        state.thumbnails.clear();
+        state.failures.clear();
+        state.failure_times.clear();
+        state.source_stamps.clear();
+        state.selected_preview = None;
+        state.sync(self.hwnd);
+    }
+
     pub fn refresh(&mut self, settings: &Settings) {
         let mut state = self.state.borrow_mut();
         let refresh = state.settings.current_media != settings.current_media
@@ -362,6 +418,15 @@ impl Gallery {
         redraw(self.hwnd);
     }
 
+    pub fn set_importing(&mut self, importing: bool) {
+        let mut state = self.state.borrow_mut();
+        state.importing = importing;
+        for id in [IMPORT, IMPORT_FOLDER] {
+            enable(self.hwnd, id, !importing);
+        }
+        redraw(self.hwnd);
+    }
+
     pub fn add_imports(&mut self, paths: Vec<PathBuf>) {
         let mut state = self.state.borrow_mut();
         let usable: Vec<_> = paths
@@ -369,11 +434,12 @@ impl Gallery {
             .filter(|path| {
                 (crate::slideshow::is_image(path) || crate::is_video(path)) && path.is_file()
             })
-            .take(20)
+            .take(100)
             .collect();
         if let Some(first) = usable.first() {
             for path in &usable {
                 state.thumbnails.remove(path);
+                state.failures.remove(path);
             }
             state.select(first.clone());
             state.rebuild_recent();
@@ -402,6 +468,10 @@ impl Gallery {
 
 impl Drop for Gallery {
     fn drop(&mut self) {
+        let mut state = self.state.borrow_mut();
+        state.stop_hover_preview(self.hwnd);
+        state.main_video = None;
+        drop(state);
         if !self.is_alive() {
             return;
         }
@@ -414,11 +484,13 @@ impl Drop for Gallery {
 }
 
 fn create_controls(hwnd: HWND, instance: HINSTANCE) -> Result<()> {
+    crate::volume_slider::register(instance)?;
     let button = WINDOW_STYLE(BS_OWNERDRAW as u32) | WS_TABSTOP;
     let combo = WINDOW_STYLE(CBS_DROPDOWNLIST as u32) | WS_TABSTOP | WS_VSCROLL;
     let check = WINDOW_STYLE(BS_AUTOCHECKBOX as u32) | WS_TABSTOP;
     let controls = [
         (IMPORT, w!("BUTTON"), w!("导入文件"), button),
+        (IMPORT_FOLDER, w!("BUTTON"), w!("导入文件夹…"), button),
         (SLIDESHOW, w!("BUTTON"), w!("轮播"), button),
         (SETTINGS, w!("BUTTON"), w!("设置"), button),
         (BACK, w!("BUTTON"), w!("上一页"), button),
@@ -430,12 +502,18 @@ fn create_controls(hwnd: HWND, instance: HINSTANCE) -> Result<()> {
         (CROP, w!("BUTTON"), w!("调整裁剪"), button),
         (MUTE, w!("BUTTON"), w!("静音"), check),
         (LOOP, w!("BUTTON"), w!("循环播放"), check),
+        (VOLUME, crate::volume_slider::CLASS, w!("音量"), WS_TABSTOP),
+        (AUDIO, w!("COMBOBOX"), w!(""), combo),
+        (RELINK, w!("BUTTON"), w!("重新关联…"), button),
+        (CLEAR_INVALID, w!("BUTTON"), w!("清理失效"), button),
         (DETAILS, w!("BUTTON"), w!("文件详情"), button),
         (
             PATH,
             w!("EDIT"),
             w!(""),
-            WINDOW_STYLE((ES_READONLY | ES_AUTOHSCROLL) as u32) | WS_TABSTOP,
+            WINDOW_STYLE((ES_READONLY | ES_MULTILINE | ES_AUTOVSCROLL) as u32)
+                | WS_TABSTOP
+                | WS_VSCROLL,
         ),
         (ADD_TO_SLIDESHOW, w!("BUTTON"), w!("加入轮播"), button),
         (APPLY, w!("BUTTON"), w!("应用"), button),
@@ -459,7 +537,7 @@ fn create_controls(hwnd: HWND, instance: HINSTANCE) -> Result<()> {
                 },
                 class,
                 label,
-                WS_CHILD | style,
+                WS_CHILD | style | WS_CLIPCHILDREN,
                 0,
                 0,
                 0,
@@ -522,6 +600,48 @@ fn redraw(hwnd: HWND) {
     }
 }
 
+fn redraw_control(hwnd: HWND, id: u32) {
+    if let Some(item) = control(hwnd, id) {
+        unsafe {
+            let _ = InvalidateRect(Some(item), None, false);
+        }
+    }
+}
+
+#[inline(never)]
+pub(crate) fn paint_buffered(dc: HDC, bounds: RECT, draw: &mut dyn FnMut(HDC)) {
+    unsafe {
+        let buffer = CreateCompatibleDC(Some(dc));
+        if buffer.is_invalid() {
+            draw(dc);
+            return;
+        }
+        let bitmap = CreateCompatibleBitmap(dc, width(bounds).max(1), height(bounds).max(1));
+        if bitmap.is_invalid() {
+            let _ = DeleteDC(buffer);
+            draw(dc);
+            return;
+        }
+        let old = SelectObject(buffer, bitmap.into());
+        let _ = SetWindowOrgEx(buffer, bounds.left, bounds.top, None);
+        draw(buffer);
+        let _ = BitBlt(
+            dc,
+            bounds.left,
+            bounds.top,
+            width(bounds),
+            height(bounds),
+            Some(buffer),
+            bounds.left,
+            bounds.top,
+            SRCCOPY,
+        );
+        SelectObject(buffer, old);
+        let _ = DeleteObject(bitmap.into());
+        let _ = DeleteDC(buffer);
+    }
+}
+
 fn label(hwnd: HWND, id: u32, text: &str) {
     if let Some(item) = control(hwnd, id) {
         let text = wide(text);
@@ -580,6 +700,48 @@ fn enable(hwnd: HWND, id: u32, enabled: bool) {
 fn same_path(a: &Path, b: &Path) -> bool {
     a.as_os_str().eq_ignore_ascii_case(b.as_os_str())
 }
+fn format_modified(time: std::time::SystemTime) -> String {
+    use windows::Win32::{
+        Foundation::{FILETIME, SYSTEMTIME},
+        System::Time::FileTimeToSystemTime,
+    };
+    let Ok(elapsed) = time.duration_since(std::time::UNIX_EPOCH) else {
+        return "未知".into();
+    };
+    let ticks = (u128::from(elapsed.as_secs()) + 11_644_473_600) * 10_000_000
+        + u128::from(elapsed.subsec_nanos() / 100);
+    let Ok(ticks) = u64::try_from(ticks) else {
+        return "未知".into();
+    };
+    let file = FILETIME {
+        dwLowDateTime: ticks as u32,
+        dwHighDateTime: (ticks >> 32) as u32,
+    };
+    let mut result = SYSTEMTIME::default();
+    if unsafe { FileTimeToSystemTime(&file, &mut result) }.is_err() {
+        return "未知".into();
+    }
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02} UTC",
+        result.wYear, result.wMonth, result.wDay, result.wHour, result.wMinute, result.wSecond
+    )
+}
+
+fn file_stamp(path: &Path) -> Option<(u64, std::time::SystemTime)> {
+    let metadata = path.metadata().ok()?;
+    Some((metadata.len(), metadata.modified().ok()?))
+}
+
+fn failure_caption(failure: FailureKind) -> &'static str {
+    match failure {
+        FailureKind::Missing => "已移动或删除",
+        FailureKind::AccessDenied => "无权读取",
+        FailureKind::Unsupported => "不支持的媒体",
+        FailureKind::Decode => "无法解码",
+        FailureKind::Changed => "文件已变化，请重试",
+    }
+}
+
 fn filename(path: &Path) -> String {
     path.file_name()
         .unwrap_or_default()
@@ -595,8 +757,23 @@ fn current_on<'a>(
     screens: &[Monitor],
     monitor: &Monitor,
 ) -> Option<&'a str> {
+    if let Some(path) = settings
+        .monitor_assignments
+        .iter()
+        .find(|assignment| assignment.id == monitor.id)
+        .and_then(|assignment| assignment.media_path.as_deref())
+        .filter(|path| settings.per_monitor_images || crate::is_video(Path::new(path)))
+    {
+        return Some(path);
+    }
     let media = settings.current_media.as_ref();
-    if let Some(entry) = media.filter(|entry| entry.kind == MediaKind::Video) {
+    if let Some(entry) = media.filter(|entry| {
+        entry.kind == MediaKind::Video
+            && !settings
+                .monitor_assignments
+                .iter()
+                .any(|assignment| assignment.video.is_some())
+    }) {
         let running_here = match &settings.video.target {
             VideoTarget::All => true,
             VideoTarget::Primary => monitor.primary,
@@ -628,8 +805,7 @@ fn current_on<'a>(
 }
 
 fn draft_for(settings: &Settings, path: PathBuf, target: Option<String>) -> Selection {
-    let assignment = settings
-        .per_monitor_images
+    let assignment = (settings.per_monitor_images || crate::is_video(&path))
         .then(|| {
             settings.monitor_assignments.iter().find(|a| {
                 target.as_deref() == Some(a.id.as_str())
@@ -660,6 +836,9 @@ fn draft_for(settings: &Settings, path: PathBuf, target: Option<String>) -> Sele
             ..Default::default()
         }
     };
+    let video = assignment
+        .and_then(|assignment| assignment.video.as_ref())
+        .unwrap_or(&settings.video);
     Selection {
         path,
         target,
@@ -670,8 +849,11 @@ fn draft_for(settings: &Settings, path: PathBuf, target: Option<String>) -> Sele
         },
         crop: image.crop,
         crop_lock: image.crop_lock_to_monitor,
-        mute: settings.video.mute,
-        looping: settings.video.loop_playback,
+        mute: video.mute,
+        looping: video.loop_playback,
+        video_mode: video.display_mode,
+        volume: video.volume,
+        audio_monitor: video.audio_monitor.clone(),
     }
 }
 
@@ -728,6 +910,49 @@ fn preview_transform(
     }
 }
 
+fn paint_preview(dc: HDC, picture: &Picture, draft: &Selection, frame: RECT, target: (u32, u32)) {
+    if crate::is_video(&draft.path) {
+        picture::fill(dc, frame, crate::desktop::background_color());
+        let source_size = picture.source_size();
+        if let Some((source, dest)) = crate::video::layout_rects(
+            rect(0, 0, target.0 as i32, target.1 as i32),
+            source_size.0,
+            source_size.1,
+            source_size.0,
+            source_size.1,
+            draft.video_mode,
+        ) {
+            let map_x = |x: i32| {
+                frame.left
+                    + (i64::from(x) * i64::from(width(frame)) / i64::from(target.0.max(1))) as i32
+            };
+            let map_y = |y: i32| {
+                frame.top
+                    + (i64::from(y) * i64::from(height(frame)) / i64::from(target.1.max(1))) as i32
+            };
+            picture.paint_mode(
+                dc,
+                CropRect {
+                    x: source.left,
+                    y: source.top,
+                    width: source.right - source.left,
+                    height: source.bottom - source.top,
+                },
+                RECT {
+                    left: map_x(dest.left),
+                    top: map_y(dest.top),
+                    right: map_x(dest.right),
+                    bottom: map_y(dest.bottom),
+                },
+                DWPOS_STRETCH,
+            );
+        }
+    } else {
+        let (crop, mode) = preview_transform(picture, draft, target);
+        picture.paint_mode(dc, crop, frame, mode);
+    }
+}
+
 fn zoom_crop(crop: CropRect, wheel: i16) -> CropRect {
     let amount = 1.14_f32.powf(-f32::from(wheel) / 120.0);
     let max = 1.0 / f32::max(crop.width, crop.height);
@@ -742,6 +967,13 @@ fn zoom_crop(crop: CropRect, wheel: i16) -> CropRect {
         height,
     }
 }
+
+const VIDEO_MODES: [VideoDisplayMode; 4] = [
+    VideoDisplayMode::Fill,
+    VideoDisplayMode::Fit,
+    VideoDisplayMode::Center,
+    VideoDisplayMode::Stretch,
+];
 
 const MODES: [ImageDisplayMode; 4] = [
     ImageDisplayMode::Fill,
@@ -786,7 +1018,7 @@ impl State {
             detail.left + self.px(16),
             detail.top + self.px(78),
             (width(detail) - self.px(32)).max(1),
-            (height(detail) - self.px(244)).max(1),
+            (height(detail) - self.px(286)).max(1),
         );
         Layout {
             bounds,
@@ -797,7 +1029,17 @@ impl State {
     }
 
     fn assign_fonts(&self, hwnd: HWND) {
-        for id in [TARGET, TARGET_LABEL, MODE, MODE_LABEL, MUTE, LOOP, PATH] {
+        for id in [
+            TARGET,
+            TARGET_LABEL,
+            MODE,
+            MODE_LABEL,
+            MUTE,
+            LOOP,
+            VOLUME,
+            AUDIO,
+            PATH,
+        ] {
             send(hwnd, id, WM_SETFONT, self.fonts.body.0 as usize);
         }
     }
@@ -929,33 +1171,93 @@ impl State {
         });
     }
 
-    fn queue_thumbnails(&self) {
+    fn queue_thumbnails(&mut self, hwnd: HWND) {
         let Some(worker) = &self.worker else {
             return;
         };
-        let start = self.page * self.page_size;
-        let paths = self
-            .draft
+        if let Some(draft) = &self.draft {
+            let bounds = self.layout(hwnd).preview;
+            let video = crate::is_video(&draft.path);
+            let crop = !video && draft.mode == ImageDisplayMode::Crop;
+            let limit = if video {
+                1920
+            } else if crop {
+                2048
+            } else {
+                2560
+            };
+            let raw = if crop {
+                (2048u32, 2048u32)
+            } else {
+                (width(bounds).max(1) as u32, height(bounds).max(1) as u32)
+            };
+            let edge = raw.0.max(raw.1).max(limit);
+            let size = (
+                ((u64::from(raw.0) * u64::from(limit)) / u64::from(edge)).max(1) as u32,
+                ((u64::from(raw.1) * u64::from(limit)) / u64::from(edge)).max(1) as u32,
+            );
+            let purpose = if crop {
+                ThumbPurpose::CropInspect
+            } else {
+                ThumbPurpose::SelectedPreview
+            };
+            let job = ThumbJob {
+                path: draft.path.clone(),
+                size,
+                purpose,
+            };
+            if !self.selected_preview.as_ref().is_some_and(|(old, _)| {
+                old.path == job.path && old.size == job.size && old.purpose == job.purpose
+            }) && worker.request_job(job.clone())
+            {
+                self.selected_preview = Some((job, None));
+            }
+        } else {
+            self.selected_preview = None;
+        }
+        let paths = self.wanted_cards();
+        self.thumbnails.retain(|path, _| paths.contains(path));
+        self.source_stamps.retain(|path, _| {
+            paths.contains(path) || self.draft.as_ref().is_some_and(|draft| draft.path == *path)
+        });
+        if let Some(draft) = &self.draft {
+            self.source_stamps
+                .entry(draft.path.clone())
+                .or_insert_with(|| file_stamp(&draft.path));
+        }
+        for path in paths {
+            self.source_stamps
+                .entry(path.clone())
+                .or_insert_with(|| file_stamp(&path));
+            if !self.thumbnails.contains_key(&path) {
+                worker.request(path);
+            }
+        }
+    }
+
+    fn wanted_cards(&self) -> std::collections::HashSet<PathBuf> {
+        let mut wanted = std::collections::HashSet::new();
+        for path in self
+            .monitors
             .iter()
-            .map(|draft| draft.path.as_path())
+            .skip(self.monitor_start())
+            .take(MONITOR_CARDS)
+            .filter_map(|monitor| current_on(&self.settings, &self.monitors, monitor))
+            .map(Path::new)
             .chain(
                 self.recent
                     .iter()
-                    .skip(start)
+                    .skip(self.page * self.page_size)
                     .take(self.page_size)
                     .map(|media| Path::new(&media.path)),
             )
-            .chain(
-                self.monitors
-                    .iter()
-                    .filter_map(|m| current_on(&self.settings, &self.monitors, m))
-                    .map(Path::new),
-            );
-        for path in paths {
-            if !self.thumbnails.contains_key(path) {
-                worker.request(path.to_owned());
+        {
+            if wanted.len() >= 6 {
+                break;
             }
+            wanted.insert(path.to_owned());
         }
+        wanted
     }
 
     fn update_target_options(&self, hwnd: HWND) {
@@ -986,9 +1288,197 @@ impl State {
         })
     }
 
+    fn media_path(&self, id: u32) -> Option<PathBuf> {
+        if (CARD_FIRST..CARD_FIRST + self.page_size as u32).contains(&id) {
+            self.recent
+                .get(self.page * self.page_size + (id - CARD_FIRST) as usize)
+                .map(|entry| PathBuf::from(&entry.path))
+        } else if (MONITOR_FIRST..MONITOR_FIRST + MONITOR_CARDS as u32).contains(&id) {
+            self.monitors
+                .get(self.monitor_start() + (id - MONITOR_FIRST) as usize)
+                .and_then(|monitor| current_on(&self.settings, &self.monitors, monitor))
+                .map(PathBuf::from)
+        } else {
+            None
+        }
+    }
+
+    fn hover_candidate(&self) -> Option<(u32, PathBuf)> {
+        let id = self.hovered?;
+        let path = self.media_path(id)?;
+        crate::is_video(&path).then_some((id, path))
+    }
+
+    fn hover_bounds(&self, card: HWND) -> Option<RECT> {
+        let mut bounds = RECT::default();
+        unsafe { GetClientRect(card, &mut bounds).ok()? };
+        if let Some(id) = self.hovered
+            && (MONITOR_FIRST..MONITOR_FIRST + MONITOR_CARDS as u32).contains(&id)
+        {
+            let monitor = self
+                .monitors
+                .get(self.monitor_start() + (id - MONITOR_FIRST) as usize)?;
+            return Some(aspect_frame(
+                rect(
+                    self.px(8),
+                    self.px(8),
+                    self.px(61),
+                    (height(bounds) - self.px(16)).max(1),
+                ),
+                monitor.size(),
+            ));
+        }
+        Some(rect(
+            self.px(6),
+            self.px(6),
+            (width(bounds) - self.px(12)).max(1),
+            (height(bounds) - self.px(53)).max(1),
+        ))
+    }
+
+    fn stop_hover_preview(&mut self, hwnd: HWND) {
+        unsafe {
+            let _ = KillTimer(Some(hwnd), HOVER_TIMER);
+        }
+        if let Some(preview) = self.hover_preview.take() {
+            let id = preview.id;
+            drop(preview);
+            redraw_control(hwnd, id);
+        }
+    }
+
+    fn sync_hover_preview(&mut self, hwnd: HWND) {
+        let candidate = self.hover_candidate();
+        if let Some(preview) = &self.hover_preview
+            && candidate
+                .as_ref()
+                .is_some_and(|(id, path)| *id == preview.id && *path == preview.path)
+        {
+            if let Some(card) = control(hwnd, preview.id)
+                && let Some(bounds) = self.hover_bounds(card)
+            {
+                let _ = preview.surface.set_bounds(bounds);
+            }
+            return;
+        }
+        self.stop_hover_preview(hwnd);
+        if candidate.is_some() {
+            // Avoid opening a decoder while the pointer just travels across a card.
+            unsafe {
+                SetTimer(Some(hwnd), HOVER_TIMER, 200, None);
+            }
+        }
+    }
+
+    fn start_hover_preview(&mut self, hwnd: HWND) {
+        unsafe {
+            let _ = KillTimer(Some(hwnd), HOVER_TIMER);
+        }
+        let Some((id, path)) = self.hover_candidate() else {
+            return;
+        };
+        let Some(card) = control(hwnd, id) else {
+            return;
+        };
+        let mut cursor = POINT::default();
+        let mut bounds = RECT::default();
+        unsafe {
+            if !IsWindowVisible(card).as_bool()
+                || IsIconic(hwnd).as_bool()
+                || GetCursorPos(&mut cursor).is_err()
+                || GetWindowRect(card, &mut bounds).is_err()
+                || !(bounds.left..bounds.right).contains(&cursor.x)
+                || !(bounds.top..bounds.bottom).contains(&cursor.y)
+            {
+                return;
+            }
+        }
+        if let Some(bounds) = self.hover_bounds(card)
+            && let Ok(surface) = crate::media_surface::VideoSurface::new(card, &path, bounds)
+        {
+            self.hover_preview = Some(HoverPreview { id, path, surface });
+            redraw_control(hwnd, id);
+        }
+    }
+
+    fn open_media(&mut self, hwnd: HWND, path: PathBuf) {
+        self.stop_hover_preview(hwnd);
+        // Opening an owned window pumps WM_ACTIVATE while Gallery is borrowed.
+        // Pause explicitly before that reentrant message can be skipped.
+        if let Some(surface) = self
+            .main_video
+            .as_ref()
+            .and_then(|video| video.surface.as_ref())
+        {
+            let _ = surface.set_suspended(true);
+        }
+        self.hovered = None;
+        let selection = self
+            .draft
+            .as_ref()
+            .filter(|draft| same_path(&draft.path, &path))
+            .cloned()
+            .unwrap_or_else(|| draft_for(&self.settings, path.clone(), self.target.clone()));
+        if let Err(error) = crate::media_viewer::open(hwnd, &path, selection.volume, selection.mute)
+        {
+            self.message = format!("无法打开媒体预览：{error}");
+            self.sync_main_video(hwnd);
+            redraw(hwnd);
+        }
+    }
+
+    fn sync_main_video(&mut self, hwnd: HWND) {
+        let selection = self
+            .draft
+            .as_ref()
+            .filter(|draft| crate::is_video(&draft.path))
+            .cloned();
+        let visible = unsafe { IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() };
+        let Some(draft) = selection.filter(|_| visible) else {
+            self.main_video = None;
+            return;
+        };
+        let stamp = file_stamp(&draft.path);
+        let replace = self
+            .main_video
+            .as_ref()
+            .is_none_or(|video| video.path != draft.path || video.stamp != stamp);
+        let bounds = self.layout(hwnd).preview;
+        if replace {
+            // Release the old decoder before creating the next selected preview.
+            self.main_video = None;
+            let surface = crate::media_surface::VideoSurface::for_viewer(
+                hwnd,
+                &draft.path,
+                bounds,
+                draft.volume,
+                draft.mute,
+            )
+            .ok();
+            // Retain a failed attempt until selection/source changes, avoiding retry loops.
+            self.main_video = Some(MainVideo {
+                path: draft.path,
+                stamp,
+                surface,
+            });
+        }
+        if let Some(surface) = self
+            .main_video
+            .as_ref()
+            .and_then(|video| video.surface.as_ref())
+        {
+            let _ = surface.set_bounds(bounds);
+            let _ = surface.configure(draft.volume, draft.mute, draft.looping);
+            // An inactive gallery yields its audio to the desktop or enlarged viewer.
+            let _ = surface.set_suspended(unsafe { GetForegroundWindow() != hwnd });
+        }
+    }
+
     fn sync(&mut self, hwnd: HWND) {
         self.sync_controls(hwnd);
-        self.queue_thumbnails();
+        self.sync_main_video(hwnd);
+        self.queue_thumbnails(hwnd);
+        self.sync_hover_preview(hwnd);
         redraw(hwnd);
     }
 
@@ -1003,9 +1493,10 @@ impl State {
         let right = d.right - px(16);
         let row = bottom - px(142);
         for (id, offset, w) in [
-            (SLIDESHOW, 316, 68),
-            (SETTINGS, 240, 68),
-            (IMPORT, 164, 144),
+            (IMPORT, 392, 96),
+            (IMPORT_FOLDER, 288, 116),
+            (SLIDESHOW, 164, 68),
+            (SETTINGS, 88, 68),
         ] {
             positions.push((
                 id,
@@ -1025,8 +1516,8 @@ impl State {
                 px(216),
             )),
         ));
-        positions.push((BACK, Some(small(l.left + px(16), bottom - px(64), px(76)))));
-        positions.push((NEXT, Some(small(l.left + px(100), bottom - px(64), px(76)))));
+        positions.push((BACK, Some(small(l.left + px(16), bottom - px(64), px(64)))));
+        positions.push((NEXT, Some(small(l.left + px(88), bottom - px(64), px(64)))));
         positions.push((
             CLEAR,
             Some(small(l.right - px(96), bottom - px(64), px(80))),
@@ -1034,10 +1525,18 @@ impl State {
         let draft = self.draft.as_ref();
         let video = draft.is_some_and(|d| crate::is_video(&d.path));
         let image = draft.is_some() && !video;
-        positions.push((MODE_LABEL, image.then(|| rect(left, row, px(78), px(28)))));
+        let mode_row = if video { row - px(40) } else { row };
+        positions.push((
+            MODE_LABEL,
+            draft
+                .is_some()
+                .then(|| rect(left, mode_row, px(78), px(28))),
+        ));
         positions.push((
             MODE,
-            image.then(|| rect(left + px(78), row - px(3), px(106), px(156))),
+            draft
+                .is_some()
+                .then(|| rect(left + px(78), mode_row - px(3), px(106), px(156))),
         ));
         positions.push((
             CROP,
@@ -1049,6 +1548,38 @@ impl State {
             LOOP,
             video.then(|| small(left + px(84), row - px(5), px(108))),
         ));
+        positions.push((
+            VOLUME,
+            video.then(|| {
+                rect(
+                    left + px(196),
+                    mode_row - px(3),
+                    (right - left - px(196)).max(1),
+                    px(28),
+                )
+            }),
+        ));
+        positions.push((
+            AUDIO,
+            video.then(|| {
+                rect(
+                    left + px(196),
+                    row - px(3),
+                    (right - left - px(196)).max(1),
+                    px(220),
+                )
+            }),
+        ));
+        positions.push((
+            RELINK,
+            draft
+                .filter(|draft| self.failures.contains_key(&draft.path))
+                .map(|_| small(left + px(98), bottom - px(108), px(112))),
+        ));
+        positions.push((
+            CLEAR_INVALID,
+            Some(small(l.right - px(208), bottom - px(64), px(104))),
+        ));
         positions.push((APPLY, Some(small(left, bottom - px(66), right - left))));
         positions.push((
             DETAILS,
@@ -1058,18 +1589,14 @@ impl State {
         ));
         positions.push((
             PATH,
-            (draft.is_some() && self.details).then(|| {
-                rect(
-                    left + px(98),
-                    bottom - px(101),
-                    right - left - px(98),
-                    px(24),
-                )
-            }),
+            (draft.is_some() && self.details).then_some(layout.preview),
         ));
         positions.push((
             ADD_TO_SLIDESHOW,
-            (image && !self.details).then(|| small(left + px(98), bottom - px(108), px(106))),
+            (image
+                && !self.details
+                && !draft.is_some_and(|draft| self.failures.contains_key(&draft.path)))
+            .then(|| small(left + px(98), bottom - px(108), px(106))),
         ));
         positions.push((
             REMOVE,
@@ -1113,7 +1640,20 @@ impl State {
         if width(layout.bounds) < self.px(240) || height(layout.bounds) < self.px(280) {
             return;
         }
-        let page_size = if height(layout.library) >= self.px(660) {
+        let monitor_sources = self
+            .monitors
+            .iter()
+            .skip(self.monitor_start())
+            .take(MONITOR_CARDS)
+            .filter_map(|monitor| current_on(&self.settings, &self.monitors, monitor))
+            .collect::<std::collections::HashSet<_>>()
+            .len();
+        // Two-column pages reserve cache slots for every visible monitor preview.
+        let page_size = if monitor_sources >= 3 {
+            2
+        } else if monitor_sources > 0 {
+            4
+        } else if height(layout.library) >= self.px(660) {
             6
         } else {
             4
@@ -1133,7 +1673,14 @@ impl State {
         let draft = self.draft.as_ref();
         enable(hwnd, BACK, self.page > 0);
         enable(hwnd, NEXT, self.page + 1 < self.page_count());
-        enable(hwnd, APPLY, draft.is_some() && !self.monitors.is_empty());
+        let usable = draft.is_some_and(|draft| !self.failures.contains_key(&draft.path));
+        enable(hwnd, APPLY, usable && !self.monitors.is_empty());
+        enable(hwnd, CROP, usable);
+        enable(
+            hwnd,
+            ADD_TO_SLIDESHOW,
+            usable && draft.is_some_and(|draft| !crate::is_video(&draft.path)),
+        );
         enable(hwnd, TARGET, !self.monitors.is_empty());
         enable(hwnd, CLEAR, !self.settings.recent_media.is_empty());
         let target = self
@@ -1143,18 +1690,54 @@ impl State {
             .map_or(0, |i| i + 1);
         send(hwnd, TARGET, CB_SETCURSEL, target);
         if let Some(draft) = draft {
+            let video = crate::is_video(&draft.path);
+            send(hwnd, MODE, CB_RESETCONTENT, 0);
+            if let Some(mode) = control(hwnd, MODE) {
+                for caption in if video {
+                    ["填充", "适应", "居中", "拉伸"]
+                } else {
+                    ["填充", "适应", "拉伸", "手动裁剪"]
+                } {
+                    combo_add(mode, caption);
+                }
+            }
+            send(hwnd, AUDIO, CB_RESETCONTENT, 0);
+            if let Some(audio) = control(hwnd, AUDIO) {
+                combo_add(audio, "声音：主屏优先");
+                for monitor in &self.monitors {
+                    combo_add(audio, &format!("声音：{}", screen_name(monitor)));
+                }
+            }
+            let audio = draft
+                .audio_monitor
+                .as_ref()
+                .and_then(|id| self.monitors.iter().position(|monitor| &monitor.id == id))
+                .map_or(0, |index| index + 1);
+            send(hwnd, AUDIO, CB_SETCURSEL, audio);
+            if let Some(volume) = control(hwnd, VOLUME) {
+                crate::volume_slider::set_value(volume, draft.volume);
+            }
             send(
                 hwnd,
                 MODE,
                 CB_SETCURSEL,
-                MODES
-                    .iter()
-                    .position(|mode| mode == &draft.mode)
-                    .unwrap_or(0),
+                if video {
+                    VIDEO_MODES
+                        .iter()
+                        .position(|mode| mode == &draft.video_mode)
+                        .unwrap_or(0)
+                } else {
+                    MODES
+                        .iter()
+                        .position(|mode| mode == &draft.mode)
+                        .unwrap_or(0)
+                },
             );
             send(hwnd, MUTE, BM_SETCHECK, usize::from(draft.mute));
             send(hwnd, LOOP, BM_SETCHECK, usize::from(draft.looping));
-            label(hwnd, PATH, &draft.path.to_string_lossy());
+            if self.details {
+                label(hwnd, PATH, &self.detail_text(draft));
+            }
         }
         for index in 0..MAX_CARDS {
             let id = CARD_FIRST + index as u32;
@@ -1166,6 +1749,11 @@ impl State {
                 if self.in_use(path) {
                     name.push_str("，当前使用");
                 }
+                name.push_str(if entry.kind == MediaKind::Video {
+                    "，悬停静音预览，双击放大"
+                } else {
+                    "，双击放大"
+                });
                 label(hwnd, id, &name);
             }
         }
@@ -1192,6 +1780,7 @@ impl State {
         Some(
             match id {
                 IMPORT => "导入文件",
+                IMPORT_FOLDER => "导入文件夹…",
                 SLIDESHOW => "轮播",
                 SETTINGS => "设置",
                 BACK => "上一页",
@@ -1202,6 +1791,8 @@ impl State {
                 ADD_TO_SLIDESHOW => "加入轮播",
                 REMOVE => "移除记录",
                 CLEAR => "清空记录",
+                RELINK => "重新关联…",
+                CLEAR_INVALID => "清理失效",
                 APPLY => return Some(apply_caption(self.target.as_deref(), &self.monitors)),
                 _ => return None,
             }
@@ -1222,7 +1813,12 @@ impl State {
     }
 
     fn apply_action(&self, edit_crop: bool) -> Option<Action> {
-        if self.monitors.is_empty() {
+        if self.monitors.is_empty()
+            || self
+                .draft
+                .as_ref()
+                .is_some_and(|draft| self.failures.contains_key(&draft.path))
+        {
             return None;
         }
         self.draft.clone().map(|draft| {
@@ -1232,6 +1828,75 @@ impl State {
                 Action::Apply(draft)
             }
         })
+    }
+
+    fn context_menu(&mut self, hwnd: HWND, source: HWND, mut point: POINT) {
+        // Popup menus run a nested message loop while this state is borrowed.
+        // Stop first so a deferred WM_MOUSELEAVE cannot keep a decoder alive.
+        let previous = self.hovered.take();
+        self.stop_hover_preview(hwnd);
+        if let Some(id) = previous {
+            redraw_control(hwnd, id);
+        }
+        let Some(index) = (0..self.page_size)
+            .find(|index| control(hwnd, CARD_FIRST + *index as u32) == Some(source))
+        else {
+            return;
+        };
+        let Some(entry) = self.recent.get(self.page * self.page_size + index) else {
+            return;
+        };
+        self.select(PathBuf::from(&entry.path));
+        self.sync_controls(hwnd);
+        self.queue_thumbnails(hwnd);
+        let Some(draft) = &self.draft else {
+            return;
+        };
+        let failed = self.failures.contains_key(&draft.path);
+        let image = !crate::is_video(&draft.path);
+        unsafe {
+            let Ok(menu) = CreatePopupMenu() else {
+                return;
+            };
+            for (id, caption, enabled) in [
+                (
+                    APPLY,
+                    "应用到目标屏幕",
+                    !failed && !self.monitors.is_empty(),
+                ),
+                (ADD_TO_SLIDESHOW, "加入图片轮播", image && !failed),
+                (SHOW_IN_EXPLORER, "在资源管理器中显示", draft.path.exists()),
+                (REMOVE, "移除记录", true),
+                (DETAILS, "文件详情", true),
+                (RELINK, "重新定位文件", failed),
+            ] {
+                let text = wide(caption);
+                let flags = MF_STRING | if enabled { MF_ENABLED } else { MF_GRAYED };
+                let _ = AppendMenuW(menu, flags, id as usize, PCWSTR(text.as_ptr()));
+            }
+            if point.x == -1 && point.y == -1 {
+                let mut bounds = RECT::default();
+                let _ = GetWindowRect(source, &mut bounds);
+                point = POINT {
+                    x: bounds.left,
+                    y: bounds.bottom,
+                };
+            }
+            let selected = TrackPopupMenuEx(
+                menu,
+                (TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON).0,
+                point.x,
+                point.y,
+                hwnd,
+                None,
+            )
+            .0 as u32;
+            let _ = DestroyMenu(menu);
+            if selected != 0 {
+                self.command(hwnd, selected, BN_CLICKED as u32);
+            }
+        }
+        redraw(hwnd);
     }
 
     fn command(&mut self, hwnd: HWND, id: u32, code: u32) {
@@ -1250,21 +1915,62 @@ impl State {
                 MODE => {
                     let index = send(hwnd, MODE, CB_GETCURSEL, 0);
                     if let Ok(index) = usize::try_from(index)
-                        && let Some(mode) = MODES.get(index)
                         && let Some(draft) = self.draft.as_mut()
                     {
-                        draft.mode = mode.clone();
+                        if crate::is_video(&draft.path) {
+                            if let Some(mode) = VIDEO_MODES.get(index) {
+                                draft.video_mode = *mode;
+                            }
+                        } else if let Some(mode) = MODES.get(index) {
+                            draft.mode = mode.clone();
+                        }
                         self.message.clear();
+                    }
+                }
+                AUDIO => {
+                    let index = send(hwnd, AUDIO, CB_GETCURSEL, 0);
+                    if let Ok(index) = usize::try_from(index)
+                        && let Some(draft) = self.draft.as_mut()
+                    {
+                        draft.audio_monitor = index
+                            .checked_sub(1)
+                            .and_then(|index| self.monitors.get(index))
+                            .map(|monitor| monitor.id.clone());
                     }
                 }
                 _ => return,
             }
         } else if code == BN_CLICKED as u32 {
             match id {
-                IMPORT => self.request(Action::Import),
+                IMPORT if !self.importing => self.request(Action::Import),
+                IMPORT_FOLDER if !self.importing => self.request(Action::ImportFolder),
                 SLIDESHOW => self.request(Action::Slideshow),
                 SETTINGS => self.request(Action::Settings),
+                RELINK => {
+                    if let Some(draft) = &self.draft {
+                        self.request(Action::Relink(draft.path.clone()));
+                    }
+                }
+                CLEAR_INVALID => self.request(Action::ClearInvalid),
                 DETAILS => self.details = !self.details,
+                SHOW_IN_EXPLORER => {
+                    if let Some(draft) = &self.draft {
+                        let parameters = wide(&format!("/select,\"{}\"", draft.path.display()));
+                        let result = unsafe {
+                            ShellExecuteW(
+                                Some(hwnd),
+                                w!("open"),
+                                w!("explorer.exe"),
+                                PCWSTR(parameters.as_ptr()),
+                                None,
+                                SW_SHOWNORMAL,
+                            )
+                        };
+                        if result.0 as isize <= 32 {
+                            self.message = "无法在资源管理器中显示此文件。".into();
+                        }
+                    }
+                }
                 BACK => self.page = self.page.saturating_sub(1),
                 NEXT => self.page = (self.page + 1).min(self.page_count() - 1),
                 MUTE | LOOP => {
@@ -1365,6 +2071,52 @@ fn aspect_frame(bounds: RECT, aspect: (u32, u32)) -> RECT {
 }
 
 impl State {
+    fn detail_text(&self, draft: &Selection) -> String {
+        let metadata = draft.path.metadata().ok();
+        let picture = self
+            .selected_preview
+            .as_ref()
+            .filter(|(job, _)| job.path == draft.path)
+            .and_then(|(_, picture)| picture.as_ref())
+            .or_else(|| self.picture(&draft.path));
+        let state = if let Some(failure) = self.failures.get(&draft.path) {
+            failure_caption(*failure)
+        } else if metadata.is_none() {
+            "文件已移动或删除"
+        } else if picture.is_some() {
+            "可用"
+        } else {
+            "正在读取"
+        };
+        let size = metadata
+            .as_ref()
+            .map_or_else(|| "未知".into(), |info| format!("{} 字节", info.len()));
+        let dimensions = picture.map_or_else(
+            || "未知".into(),
+            |picture| {
+                let (w, h) = picture.source_size();
+                format!("{w} × {h}")
+            },
+        );
+        let duration = picture.and_then(Picture::duration_100ns).map(|time| {
+            let seconds = time / 10_000_000;
+            format!(
+                "{}:{:02}:{:02}",
+                seconds / 3600,
+                seconds / 60 % 60,
+                seconds % 60
+            )
+        });
+        let modified = metadata
+            .and_then(|info| info.modified().ok())
+            .map_or_else(|| "未知".into(), format_modified);
+        format!(
+            "状态：{state}\r\n\r\n完整路径：{}\r\n\r\n文件大小：{size}\r\n分辨率：{dimensions}{}\r\n修改时间：{modified}",
+            draft.path.display(),
+            duration.map_or_else(String::new, |duration| format!("\r\n时长：{duration}"))
+        )
+    }
+
     fn picture(&self, path: &Path) -> Option<&Picture> {
         self.thumbnails.get(path).and_then(Option::as_ref)
     }
@@ -1374,7 +2126,9 @@ impl State {
             image.paint_mode(dc, CropRect::FULL, bounds, DWPOS_FILL);
         } else {
             picture::fill(dc, bounds, SELECTED);
-            let text = if self.thumbnails.contains_key(path) || self.worker.is_none() {
+            let text = if let Some(failure) = self.failures.get(path) {
+                failure_caption(*failure)
+            } else if self.thumbnails.contains_key(path) || self.worker.is_none() {
                 "预览不可用"
             } else {
                 "正在读取"
@@ -1385,36 +2139,7 @@ impl State {
 
     fn draw_main(&self, hwnd: HWND, dc: HDC) {
         let l = self.layout(hwnd);
-        unsafe {
-            let buffer = CreateCompatibleDC(Some(dc));
-            if buffer.is_invalid() {
-                self.draw_content(dc, &l);
-                return;
-            }
-            let bitmap =
-                CreateCompatibleBitmap(dc, width(l.bounds).max(1), height(l.bounds).max(1));
-            if bitmap.is_invalid() {
-                let _ = DeleteDC(buffer);
-                self.draw_content(dc, &l);
-                return;
-            }
-            let old = SelectObject(buffer, bitmap.into());
-            self.draw_content(buffer, &l);
-            let _ = BitBlt(
-                dc,
-                0,
-                0,
-                width(l.bounds),
-                height(l.bounds),
-                Some(buffer),
-                0,
-                0,
-                SRCCOPY,
-            );
-            SelectObject(buffer, old);
-            let _ = DeleteObject(bitmap.into());
-            let _ = DeleteDC(buffer);
-        }
+        paint_buffered(dc, l.bounds, &mut |buffer| self.draw_content(buffer, &l));
     }
 
     fn draw_content(&self, dc: HDC, l: &Layout) {
@@ -1499,13 +2224,34 @@ impl State {
         picture::fill(dc, l.preview, IMAGE_SURFACE);
         if let Some(draft) = &self.draft {
             let video = crate::is_video(&draft.path);
-            if let Some(picture) = self.picture(&draft.path) {
+            if let Some(picture) = self
+                .selected_preview
+                .as_ref()
+                .filter(|(job, _)| same_path(&job.path, &draft.path))
+                .and_then(|(_, picture)| picture.as_ref())
+                .or_else(|| self.picture(&draft.path))
+            {
                 let monitor_aspect = self.preview_size();
                 let screen = aspect_frame(l.preview, monitor_aspect);
-                let (crop, position) = preview_transform(picture, draft, monitor_aspect);
-                picture.paint_mode(dc, crop, screen, position);
+                paint_preview(dc, picture, draft, screen, monitor_aspect);
+                if self
+                    .selected_preview
+                    .as_ref()
+                    .is_some_and(|(_, picture)| picture.is_none())
+                {
+                    paint_text(
+                        dc,
+                        self.fonts.caption,
+                        "正在生成高清预览",
+                        rect(screen.left, screen.top, width(screen), px(22)),
+                        TEXT,
+                        true,
+                    );
+                }
             } else {
-                let label = if self.thumbnails.contains_key(&draft.path) || self.worker.is_none() {
+                let label = if let Some(failure) = self.failures.get(&draft.path) {
+                    failure_caption(*failure)
+                } else if self.thumbnails.contains_key(&draft.path) || self.worker.is_none() {
                     "无法读取预览"
                 } else {
                     "正在读取预览"
@@ -1522,7 +2268,16 @@ impl State {
                     format!(
                         "{w} × {h} · {}",
                         if video {
-                            "视频首帧"
+                            if self
+                                .main_video
+                                .as_ref()
+                                .and_then(|video| video.surface.as_ref())
+                                .is_some_and(|surface| !surface.failed())
+                            {
+                                "视频预览 · 双击放大"
+                            } else {
+                                "视频首帧 · 双击放大"
+                            }
                         } else {
                             "桌面预览"
                         }
@@ -1551,6 +2306,14 @@ impl State {
     }
 
     fn draw_control(&self, item: &DRAWITEMSTRUCT) {
+        paint_buffered(item.hDC, item.rcItem, &mut |dc| {
+            let mut buffered = *item;
+            buffered.hDC = dc;
+            self.draw_control_content(&buffered);
+        });
+    }
+
+    fn draw_control_content(&self, item: &DRAWITEMSTRUCT) {
         let bounds = item.rcItem;
         let dc = item.hDC;
         let id = item.CtlID;
@@ -1594,7 +2357,15 @@ impl State {
             } else {
                 "图片"
             };
-            let meta = if self.in_use(path) {
+            let meta = if self
+                .hover_preview
+                .as_ref()
+                .is_some_and(|preview| preview.id == id)
+            {
+                "静音预览 · 双击放大".into()
+            } else if let Some(failure) = self.failures.get(path) {
+                failure_caption(*failure).into()
+            } else if self.in_use(path) {
                 format!("{kind} · 当前使用")
             } else {
                 kind.into()
@@ -1604,7 +2375,13 @@ impl State {
                 self.fonts.caption,
                 &meta,
                 rect(text.left, bounds.bottom - px(22), width(text), px(17)),
-                if self.in_use(path) { ACCENT } else { MUTED },
+                if self.failures.contains_key(path) {
+                    COLORREF(0x4050C0)
+                } else if self.in_use(path) {
+                    ACCENT
+                } else {
+                    MUTED
+                },
                 false,
             );
         } else if (MONITOR_FIRST..MONITOR_FIRST + MONITOR_CARDS as u32).contains(&id) {
@@ -1631,8 +2408,7 @@ impl State {
                 let frame = aspect_frame(image, monitor.size());
                 if let Some(picture) = self.picture(Path::new(path)) {
                     let applied = draft_for(&self.settings, path.into(), Some(monitor.id.clone()));
-                    let (crop, position) = preview_transform(picture, &applied, monitor.size());
-                    picture.paint_mode(dc, crop, frame, position);
+                    paint_preview(dc, picture, &applied, frame, monitor.size());
                 } else {
                     self.draw_thumbnail(dc, Path::new(path), frame);
                 }
@@ -1714,7 +2490,7 @@ fn paths_from_drop(drop: HDROP) -> Vec<PathBuf> {
     let mut files = Vec::new();
     unsafe {
         let count = DragQueryFileW(drop, u32::MAX, None);
-        for i in 0..count.min(20) {
+        for i in 0..count.min(10_000) {
             let size = DragQueryFileW(drop, i, None) as usize;
             let mut text = vec![0; size + 1];
             let actual = DragQueryFileW(drop, i, Some(&mut text)) as usize;
@@ -1743,6 +2519,24 @@ unsafe extern "system" fn button_proc(
     _data: usize,
 ) -> LRESULT {
     unsafe {
+        // Owner-drawn controls paint their complete surface in one buffered pass.
+        if msg == WM_ERASEBKGND {
+            return LRESULT(1);
+        }
+        if msg == WM_LBUTTONDBLCLK
+            && ((CARD_FIRST..CARD_FIRST + MAX_CARDS as u32).contains(&(id as u32))
+                || (MONITOR_FIRST..MONITOR_FIRST + MONITOR_CARDS as u32).contains(&(id as u32)))
+        {
+            if let Ok(parent) = GetParent(hwnd) {
+                SendMessageW(parent, OPEN_MEDIA_MESSAGE, Some(WPARAM(id)), None);
+            }
+            return LRESULT(0);
+        }
+        if msg == WM_CONTEXTMENU {
+            if let Ok(parent) = GetParent(hwnd) {
+                return SendMessageW(parent, msg, Some(WPARAM(hwnd.0 as usize)), Some(lparam));
+            }
+        }
         if msg == WM_MOUSEMOVE || msg == WM_MOUSELEAVE {
             if let Ok(parent) = GetParent(hwnd) {
                 SendMessageW(
@@ -1787,6 +2581,9 @@ unsafe extern "system" fn window_proc(
         return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
     };
     match msg {
+        WM_CONTEXTMENU => {
+            state.context_menu(hwnd, HWND(wparam.0 as *mut _), cursor_from_param(lparam))
+        }
         HOVER_MESSAGE => {
             let next = if lparam.0 != 0 {
                 Some(wparam.0 as u32)
@@ -1794,11 +2591,33 @@ unsafe extern "system" fn window_proc(
                 state.hovered.filter(|id| *id != wparam.0 as u32)
             };
             if state.hovered != next {
+                let previous = state.hovered;
                 state.hovered = next;
-                redraw(hwnd);
+                state.sync_hover_preview(hwnd);
+                for id in previous.into_iter().chain(next) {
+                    redraw_control(hwnd, id);
+                }
             }
         }
-        WM_CLOSE => state.request(Action::Close),
+        OPEN_MEDIA_MESSAGE => {
+            if let Some(path) = state.media_path(wparam.0 as u32) {
+                state.open_media(hwnd, path);
+            }
+        }
+        crate::volume_slider::CHANGED => {
+            if control(hwnd, VOLUME).is_some_and(|volume| volume.0 as isize == lparam.0)
+                && wparam.0 <= 100
+                && let Some(draft) = state.draft.as_mut()
+            {
+                draft.volume = wparam.0 as u8;
+                state.sync_main_video(hwnd);
+            }
+        }
+        WM_CLOSE => {
+            state.main_video = None;
+            state.stop_hover_preview(hwnd);
+            state.request(Action::Close);
+        }
         WM_COMMAND => state.command(
             hwnd,
             (wparam.0 & 0xffff) as u32,
@@ -1807,13 +2626,147 @@ unsafe extern "system" fn window_proc(
         WM_DROPFILES => state.request(Action::Drop(paths_from_drop(HDROP(wparam.0 as *mut _)))),
         crate::THUMBNAIL_MESSAGE => {
             if let Some(worker) = &state.worker {
-                let updates = worker.take();
-                state.thumbnails.extend(updates);
-                state.queue_thumbnails();
+                let updates = worker.take_jobs();
+                for result in updates {
+                    let path = result.job.path.clone();
+                    let card = result.job.purpose == ThumbPurpose::Card;
+                    let relevant = if card {
+                        state.wanted_cards().contains(&path)
+                    } else {
+                        state.selected_preview.as_ref().is_some_and(|(job, _)| {
+                            job.path == result.job.path
+                                && job.size == result.job.size
+                                && job.purpose == result.job.purpose
+                        })
+                    };
+                    if !relevant {
+                        continue;
+                    }
+                    if result.source_stamp != file_stamp(&path) {
+                        state.thumbnails.remove(&path);
+                        if !card {
+                            state.selected_preview = None;
+                        }
+                        continue;
+                    }
+                    let success = result.picture.is_some();
+                    let has_success = state.thumbnails.get(&path).is_some_and(Option::is_some)
+                        || state
+                            .selected_preview
+                            .as_ref()
+                            .is_some_and(|(job, picture)| job.path == path && picture.is_some());
+                    if success {
+                        state.failures.remove(&path);
+                        state.failure_times.remove(&path);
+                    } else if !has_success && let Some(failure) = result.failure {
+                        state.failures.insert(path.clone(), failure);
+                        state
+                            .failure_times
+                            .entry(path.clone())
+                            .or_insert_with(std::time::Instant::now);
+                    }
+                    if card {
+                        state.thumbnails.insert(path, result.picture);
+                    } else if let Some((_, picture)) = state.selected_preview.as_mut() {
+                        *picture = result.picture;
+                    }
+                }
+                state.sync_controls(hwnd);
+                state.queue_thumbnails(hwnd);
                 redraw(hwnd);
             }
         }
-        WM_SIZE => state.sync(hwnd),
+        WM_TIMER if wparam.0 == HOVER_TIMER => state.start_hover_preview(hwnd),
+        WM_TIMER if wparam.0 == 1 => {
+            if let Some(video) = state.main_video.as_mut()
+                && video
+                    .surface
+                    .as_ref()
+                    .is_some_and(|surface| surface.failed())
+            {
+                video.surface = None;
+                redraw(hwnd);
+            }
+            if state
+                .hover_preview
+                .as_ref()
+                .is_some_and(|preview| preview.surface.failed())
+            {
+                state.stop_hover_preview(hwnd);
+            }
+            let changed: Vec<_> = state
+                .source_stamps
+                .iter()
+                .filter_map(|(path, stamp)| {
+                    (file_stamp(path) != *stamp
+                        || state.failure_times.get(path).is_some_and(|time| {
+                            time.elapsed() >= std::time::Duration::from_secs(10)
+                        }))
+                    .then_some(path.clone())
+                })
+                .collect();
+            if changed.is_empty() {
+                return LRESULT(0);
+            }
+            if state
+                .hover_preview
+                .as_ref()
+                .is_some_and(|preview| changed.contains(&preview.path))
+            {
+                state.stop_hover_preview(hwnd);
+            }
+            for path in changed {
+                state.source_stamps.insert(path.clone(), file_stamp(&path));
+                state.thumbnails.remove(&path);
+                state.failures.remove(&path);
+                state.failure_times.remove(&path);
+                if state
+                    .selected_preview
+                    .as_ref()
+                    .is_some_and(|(job, _)| same_path(&job.path, &path))
+                {
+                    state.selected_preview = None;
+                }
+            }
+            state.sync(hwnd);
+        }
+        WM_SIZE => {
+            if wparam.0 == SIZE_MINIMIZED as usize {
+                state.stop_hover_preview(hwnd);
+                state.hovered = None;
+            }
+            state.sync(hwnd);
+        }
+        WM_ACTIVATE => {
+            if wparam.0 & 0xffff == WA_INACTIVE as usize {
+                let previous = state.hovered.take();
+                state.stop_hover_preview(hwnd);
+                if let Some(id) = previous {
+                    redraw_control(hwnd, id);
+                }
+            }
+            state.sync_main_video(hwnd);
+        }
+        WM_SHOWWINDOW => {
+            if wparam.0 == 0 {
+                state.main_video = None;
+                state.stop_hover_preview(hwnd);
+                state.hovered = None;
+            } else {
+                state.sync_main_video(hwnd);
+            }
+        }
+        WM_LBUTTONDBLCLK => {
+            let cursor = cursor_from_param(lparam);
+            let preview = state.layout(hwnd).preview;
+            if (preview.left..preview.right).contains(&cursor.x)
+                && (preview.top..preview.bottom).contains(&cursor.y)
+                && let Some(draft) = &state.draft
+            {
+                let path = draft.path.clone();
+                state.open_media(hwnd, path);
+            }
+        }
         WM_LBUTTONDOWN => {
             let cursor = cursor_from_param(lparam);
             if let Some((frame, crop)) = state.current_crop(hwnd, cursor) {

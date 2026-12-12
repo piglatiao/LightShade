@@ -38,6 +38,11 @@ pub fn assign(
             crop: settings.crop,
             crop_lock_to_monitor: settings.crop_lock_to_monitor,
             source_id: settings.crop_source_id.clone(),
+            video: None,
+            rotation: assignments
+                .iter()
+                .find(|old| old.id == monitor.id)
+                .and_then(|old| old.rotation.clone()),
         };
         if let Some(index) = assignments.iter().position(|old| old.id == entry.id) {
             assignments[index] = entry

@@ -1,3 +1,4 @@
+use crate::config::VideoDisplayMode;
 use std::{
     os::windows::ffi::OsStrExt,
     path::Path,
@@ -5,7 +6,7 @@ use std::{
 };
 use windows::{
     Win32::{
-        Foundation::{E_FAIL, E_UNEXPECTED, HWND, LPARAM, RECT, WPARAM},
+        Foundation::{COLORREF, E_FAIL, E_UNEXPECTED, HWND, LPARAM, RECT, WPARAM},
         Media::MediaFoundation::*,
         System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance},
         UI::WindowsAndMessaging::{GetClientRect, PostMessageW, WM_APP},
@@ -126,44 +127,144 @@ impl Video {
     pub fn configure(&self, looping: bool, mute: bool) -> Result<()> {
         unsafe {
             self.engine.SetLoop(looping)?;
-            self.engine.SetMuted(mute)
         }
+        self.set_muted(mute)
     }
 
+    pub fn set_muted(&self, muted: bool) -> Result<()> {
+        unsafe { self.engine.SetMuted(muted) }
+    }
+
+    pub fn set_volume(&self, percent: u8) -> Result<()> {
+        unsafe { self.engine.SetVolume(percent.min(100) as f64 / 100.0) }
+    }
+
+    // Compatibility entry point for callers which only need the original Fill layout.
     pub fn update_layout(&self, hwnd: HWND) -> Result<()> {
+        self.update_layout_with(
+            hwnd,
+            VideoDisplayMode::Fill,
+            crate::desktop::background_color(),
+        )
+    }
+
+    pub fn update_layout_with(
+        &self,
+        hwnd: HWND,
+        mode: VideoDisplayMode,
+        background: COLORREF,
+    ) -> Result<()> {
         unsafe {
             if !self.engine.HasVideo().as_bool() {
                 return Err(MF_E_INVALIDMEDIATYPE.into());
             }
             let engine_ex: IMFMediaEngineEx = self.engine.cast()?;
-            let mut dest = RECT::default();
-            GetClientRect(hwnd, &mut dest)?;
-            let mut aspect_width = 0;
-            let mut aspect_height = 0;
+            let mut client = RECT::default();
+            GetClientRect(hwnd, &mut client)?;
+            let (mut native_width, mut native_height) = (0, 0);
+            self.engine
+                .GetNativeVideoSize(Some(&mut native_width), Some(&mut native_height))?;
+            let (mut aspect_width, mut aspect_height) = (0, 0);
             self.engine
                 .GetVideoAspectRatio(Some(&mut aspect_width), Some(&mut aspect_height))?;
-            let width = dest.right - dest.left;
-            let height = dest.bottom - dest.top;
-            if width <= 0 || height <= 0 || aspect_width == 0 || aspect_height == 0 {
+            let Some((source, dest)) = layout_rects(
+                client,
+                native_width,
+                native_height,
+                aspect_width,
+                aspect_height,
+                mode,
+            ) else {
                 return Ok(());
-            }
-
-            let target_aspect = width as f32 / height as f32;
-            let video_aspect = aspect_width as f32 / aspect_height as f32;
-            let (trim_x, trim_y) = if video_aspect > target_aspect {
-                ((1.0 - target_aspect / video_aspect) * 0.5, 0.0)
-            } else {
-                (0.0, (1.0 - video_aspect / target_aspect) * 0.5)
             };
-            let source = MFVideoNormalizedRect {
-                left: trim_x,
-                top: trim_y,
-                right: 1.0 - trim_x,
-                bottom: 1.0 - trim_y,
+            let border = MFARGB {
+                rgbRed: background.0 as u8,
+                rgbGreen: (background.0 >> 8) as u8,
+                rgbBlue: (background.0 >> 16) as u8,
+                rgbAlpha: 255,
             };
-            engine_ex.UpdateVideoStream(Some(&source), Some(&dest), None)
+            engine_ex.UpdateVideoStream(Some(&source), Some(&dest), Some(&border))
         }
     }
+}
+
+// Keep the destination inside the client area: some renderers reject negative coordinates.
+// Center therefore clips the normalized source explicitly while preserving native pixel size.
+pub fn layout_rects(
+    client: RECT,
+    native_width: u32,
+    native_height: u32,
+    aspect_width: u32,
+    aspect_height: u32,
+    mode: VideoDisplayMode,
+) -> Option<(MFVideoNormalizedRect, RECT)> {
+    let width = (client.right as i64 - client.left as i64).clamp(0, i32::MAX as i64) as i32;
+    let height = (client.bottom as i64 - client.top as i64).clamp(0, i32::MAX as i64) as i32;
+    if width == 0 || height == 0 || native_width == 0 || native_height == 0 {
+        return None;
+    }
+    let mut source = MFVideoNormalizedRect {
+        left: 0.0,
+        top: 0.0,
+        right: 1.0,
+        bottom: 1.0,
+    };
+    let mut dest = client;
+    let video_aspect = if aspect_width > 0 && aspect_height > 0 {
+        aspect_width as f64 / aspect_height as f64
+    } else {
+        native_width as f64 / native_height as f64
+    };
+    match mode {
+        VideoDisplayMode::Fill => {
+            let target_aspect = width as f64 / height as f64;
+            if video_aspect > target_aspect {
+                let trim = ((1.0 - target_aspect / video_aspect) * 0.5) as f32;
+                source.left = trim;
+                source.right = 1.0 - trim;
+            } else {
+                let trim = ((1.0 - video_aspect / target_aspect) * 0.5) as f32;
+                source.top = trim;
+                source.bottom = 1.0 - trim;
+            }
+        }
+        VideoDisplayMode::Fit => {
+            let (fit_width, fit_height) = if video_aspect > width as f64 / height as f64 {
+                (
+                    width,
+                    (width as f64 / video_aspect)
+                        .round()
+                        .clamp(1.0, height as f64) as i32,
+                )
+            } else {
+                (
+                    (height as f64 * video_aspect)
+                        .round()
+                        .clamp(1.0, width as f64) as i32,
+                    height,
+                )
+            };
+            dest.left += (width - fit_width) / 2;
+            dest.top += (height - fit_height) / 2;
+            dest.right = dest.left + fit_width;
+            dest.bottom = dest.top + fit_height;
+        }
+        VideoDisplayMode::Center => {
+            let shown_width = native_width.min(width as u32) as i32;
+            let shown_height = native_height.min(height as u32) as i32;
+            dest.left += (width - shown_width) / 2;
+            dest.top += (height - shown_height) / 2;
+            dest.right = dest.left + shown_width;
+            dest.bottom = dest.top + shown_height;
+            // Use integral source offsets so odd source sizes remain at native pixel scale.
+            source.left = ((native_width - shown_width as u32) / 2) as f32 / native_width as f32;
+            source.top = ((native_height - shown_height as u32) / 2) as f32 / native_height as f32;
+            source.right = source.left + shown_width as f32 / native_width as f32;
+            source.bottom = source.top + shown_height as f32 / native_height as f32;
+        }
+        VideoDisplayMode::Stretch => {}
+    }
+    Some((source, dest))
 }
 
 impl Drop for Video {
