@@ -26,6 +26,7 @@ mod thumbnail;
 mod thumbs;
 mod video;
 mod video_events;
+mod video_failure;
 mod video_group;
 mod video_registry;
 mod volume_slider;
@@ -380,7 +381,11 @@ impl Drop for Notifications {
     }
 }
 
-struct Tray(NOTIFYICONDATAW);
+struct Tray {
+    data: NOTIFYICONDATAW,
+    registered: bool,
+    retry_at: Instant,
+}
 
 struct BrandIcon(HICON);
 
@@ -431,18 +436,39 @@ impl Tray {
         for (slot, code_unit) in data.szTip.iter_mut().zip("LightShade".encode_utf16()) {
             *slot = code_unit;
         }
-        let mut tray = Self(data);
-        tray.add()?;
+        let mut tray = Self {
+            data,
+            registered: false,
+            retry_at: Instant::now(),
+        };
+        let _ = tray.add();
         Ok(tray)
     }
 
     fn add(&mut self) -> Result<()> {
+        if self.registered || Instant::now() < self.retry_at {
+            return Ok(());
+        }
+        self.retry_at = Instant::now() + Duration::from_secs(2);
         unsafe {
-            Shell_NotifyIconW(NIM_ADD, &self.0).ok()?;
-            self.0.Anonymous.uVersion = NOTIFYICON_VERSION_4;
-            Shell_NotifyIconW(NIM_SETVERSION, &self.0).ok()?;
+            if !Shell_NotifyIconW(NIM_ADD, &self.data).as_bool() {
+                if Shell_NotifyIconW(NIM_MODIFY, &self.data).as_bool() {
+                    self.registered = true;
+                    return Ok(());
+                }
+                return Err(Error::from_thread());
+            }
+            self.registered = true;
+            self.data.Anonymous.uVersion = NOTIFYICON_VERSION_4;
+            let _ = Shell_NotifyIconW(NIM_SETVERSION, &self.data);
         }
         Ok(())
+    }
+
+    fn shell_restarted(&mut self) {
+        self.registered = false;
+        self.retry_at = Instant::now();
+        let _ = self.add();
     }
 
     fn set_state(&mut self, state: playback_state::State) {
@@ -451,15 +477,16 @@ impl Tray {
         for (out, code) in tip.iter_mut().take(127).zip(text.encode_utf16()) {
             *out = code;
         }
-        if self.0.szTip != tip {
-            self.0.szTip = tip;
-            let flags = self.0.uFlags;
-            self.0.uFlags = NIF_TIP;
-            unsafe {
-                let _ = Shell_NotifyIconW(NIM_MODIFY, &self.0);
-            }
-            self.0.uFlags = flags;
+        if !self.registered || self.data.szTip == tip {
+            return;
         }
+        self.data.szTip = tip;
+        let flags = self.data.uFlags;
+        self.data.uFlags = NIF_TIP;
+        unsafe {
+            let _ = Shell_NotifyIconW(NIM_MODIFY, &self.data);
+        }
+        self.data.uFlags = flags;
     }
 
     fn menu(
@@ -551,7 +578,7 @@ impl Tray {
             AppendMenuW(menu.0, MF_STRING, EXIT, w!("退出"))?;
             let icon = NOTIFYICONIDENTIFIER {
                 cbSize: std::mem::size_of::<NOTIFYICONIDENTIFIER>() as u32,
-                hWnd: self.0.hWnd,
+                hWnd: self.data.hWnd,
                 uID: TRAY_ICON_ID,
                 ..Default::default()
             };
@@ -563,7 +590,7 @@ impl Tray {
                 x: params.rcExclude.left + (params.rcExclude.right - params.rcExclude.left) / 2,
                 y: params.rcExclude.top,
             });
-            let _ = SetForegroundWindow(self.0.hWnd);
+            let _ = SetForegroundWindow(self.data.hWnd);
             TRAY_MENU_BLOCKED.set(true);
             let selected = TrackPopupMenuEx(
                 menu.0,
@@ -577,11 +604,11 @@ impl Tray {
                     .0,
                 point.x,
                 point.y,
-                self.0.hWnd,
+                self.data.hWnd,
                 placement.as_ref().map(std::ptr::from_ref),
             );
             TRAY_MENU_BLOCKED.set(false);
-            let _ = PostMessageW(Some(self.0.hWnd), WM_NULL, WPARAM(0), LPARAM(0));
+            let _ = PostMessageW(Some(self.data.hWnd), WM_NULL, WPARAM(0), LPARAM(0));
             Ok(match selected.0 as usize {
                 CHOOSE => Action::Choose,
                 TOGGLE => Action::Toggle,
@@ -599,8 +626,10 @@ impl Tray {
 
 impl Drop for Tray {
     fn drop(&mut self) {
-        unsafe {
-            let _ = Shell_NotifyIconW(NIM_DELETE, &self.0);
+        if self.registered {
+            unsafe {
+                let _ = Shell_NotifyIconW(NIM_DELETE, &self.data);
+            }
         }
     }
 }
@@ -1221,6 +1250,13 @@ struct App {
     videos: video_registry::VideoRegistry,
     picture_preview: Option<PicturePreview>,
     notifications: Option<Notifications>,
+    startup_restore_at: Option<Instant>,
+    startup_restore_attempts: u8,
+    startup_restore_path: Option<PathBuf>,
+    startup_restore_slideshow: bool,
+    startup_restore_in_flight: bool,
+    startup_check_at: Option<Instant>,
+    startup_check_attempts: u8,
 }
 
 impl App {
@@ -1234,9 +1270,24 @@ impl App {
     fn stage_video(
         &mut self,
         path: PathBuf,
-        candidate: config::Settings,
+        mut candidate: config::Settings,
         restoring: bool,
     ) -> Result<()> {
+        if restoring
+            && candidate.video.display_mode == config::VideoDisplayMode::Manual
+            && candidate
+                .video
+                .crop_source_id
+                .as_deref()
+                .is_some_and(|source_id| {
+                    picture::source_identity(&path).ok().as_deref() != Some(source_id)
+                })
+        {
+            candidate.video.crop = None;
+            candidate.video.crop_source_id = None;
+            candidate.video.crop_overrides.clear();
+            candidate.video.display_mode = config::VideoDisplayMode::Fill;
+        }
         let connected = monitors::enumerate()?;
         if unsafe { SetTimer(Some(self.owner), VIDEO_TIMER, 1000, None) } == 0 {
             return Err(Error::from_thread());
@@ -1261,6 +1312,11 @@ impl App {
     }
 
     fn commit_video(&mut self, commit: video_registry::Commit) {
+        if commit.restoring && self.startup_restore_path.as_deref() == Some(commit.path.as_path()) {
+            self.startup_restore_path = None;
+            self.startup_restore_attempts = 0;
+            self.startup_restore_in_flight = false;
+        }
         if !commit.restoring {
             self.clear_picture_preview();
             // Seed image assignments before promoting this desktop to mixed media.
@@ -1296,8 +1352,16 @@ impl App {
                     .find(|e| &e.id == id)
                     .unwrap();
                 entry.media_path = Some(commit.path.to_string_lossy().into_owned());
-                let mut video = commit.settings.clone();
-                video.target = config::VideoTarget::Monitor(id.clone());
+                let video = commit
+                    .monitor_settings
+                    .iter()
+                    .find(|(monitor_id, _)| monitor_id == id)
+                    .map(|(_, settings)| settings.clone())
+                    .unwrap_or_else(|| {
+                        let mut settings = commit.settings.clone();
+                        settings.target = config::VideoTarget::Monitor(id.clone());
+                        settings
+                    });
                 entry.video = Some(video);
                 entry.source_id = None;
                 entry.crop = None;
@@ -1334,11 +1398,16 @@ impl App {
                 full_screen_monitor(self.owner, id, &connected)
             });
         for error in errors {
-            show_error(
-                self.owner,
-                "一台显示器的视频恢复失败，其他显示器保持播放。",
-                &error,
-            );
+            if self.startup_restore_in_flight {
+                self.startup_restore_in_flight = false;
+                self.retry_startup_restore("无法恢复上次视频壁纸。", &error);
+            } else {
+                show_error(
+                    self.owner,
+                    "一台显示器的视频恢复失败，其他显示器保持播放。",
+                    &error,
+                );
+            }
         }
         if let Err(error) = self
             .videos
@@ -1360,8 +1429,17 @@ impl App {
     }
 
     fn video_error(&mut self, id: usize, error: Error) {
-        match self.videos.fail(id) {
-            Some(true) if self.gallery_window.is_some() => {
+        let disposition = self.videos.fail(id);
+        if disposition == Some(video_failure::FailureDisposition::Retrying) {
+            return;
+        }
+        if self.startup_restore_in_flight && disposition.is_some() {
+            self.startup_restore_in_flight = false;
+            self.retry_startup_restore("无法恢复上次视频壁纸。", &error);
+            return;
+        }
+        match disposition {
+            Some(video_failure::FailureDisposition::Report) if self.gallery_window.is_some() => {
                 self.gallery_feedback(&format!("视频壁纸应用失败，已保留之前壁纸。{error}"))
             }
             Some(_) => show_error(
@@ -1406,6 +1484,16 @@ impl App {
             };
             let mut video = entry.video.unwrap_or_else(|| self.settings.video.clone());
             video.target = config::VideoTarget::Monitor(entry.id.clone());
+            if video.display_mode == config::VideoDisplayMode::Manual
+                && video.crop_source_id.as_deref().is_some_and(|source_id| {
+                    picture::source_identity(&path).ok().as_deref() != Some(source_id)
+                })
+            {
+                video.crop = None;
+                video.crop_source_id = None;
+                video.crop_overrides.clear();
+                video.display_mode = config::VideoDisplayMode::Fill;
+            }
             // Persist disconnected records as dormant slots; never move their video onto another screen.
             self.videos
                 .restore_record(entry.id, path, video, &connected);
@@ -1518,6 +1606,7 @@ impl App {
         let mut start_requested = false;
         match edit {
             TargetEdit::Next => {
+                self.cancel_startup_restore();
                 self.sync_slideshow();
                 let deferred = self.save_deferred.replace(true);
                 let result = self.advance_target(&key);
@@ -1630,6 +1719,7 @@ impl App {
             self.rotation.refresh(&key, Instant::now());
         }
         if start_requested {
+            self.cancel_startup_restore();
             // Explicit Start can replace a manually selected video, after a folder snapshot is ready.
             self.rotation
                 .set_pause(&key, rotation::PauseReason::Manual, false, Instant::now());
@@ -1909,7 +1999,29 @@ impl App {
     }
 
     fn apply_manual(&mut self, path: PathBuf) {
+        self.cancel_startup_restore();
         self.apply_with_origin(path, true);
+    }
+
+    /// 用户选择新壁纸或轮播操作后取消尚未执行的启动恢复。
+    fn cancel_startup_restore(&mut self) {
+        self.startup_restore_at = None;
+        self.startup_restore_attempts = 0;
+        self.startup_restore_path = None;
+        self.startup_restore_slideshow = false;
+        self.startup_restore_in_flight = false;
+    }
+
+    /// 启动资源未就绪时延后重试，达到次数上限后再提示用户。
+    fn retry_startup_restore(&mut self, message: &str, error: &Error) {
+        if self.startup_restore_attempts < 5 {
+            self.startup_restore_at = Some(Instant::now() + Duration::from_secs(2));
+        } else {
+            self.startup_restore_path = None;
+            self.startup_restore_slideshow = false;
+            self.startup_restore_in_flight = false;
+            show_error(self.owner, message, error);
+        }
     }
 
     fn open_settings(&mut self) {
@@ -2173,15 +2285,36 @@ impl App {
             window.show();
             return Ok(());
         }
-        if !slideshow::is_image(&selection.path) {
-            return Err(Error::new(E_INVALIDARG, "只有图片可以裁剪。"));
-        }
         let connected = monitors::enumerate()?;
         let monitor = if let Some(id) = selection.target.as_deref() {
             image_assignment::selected(&connected, Some(id))?[0]
         } else {
             monitors::target(&connected, None).ok_or(E_FAIL)?
         };
+        let all_screens = selection.target.is_none();
+        let targets = if all_screens {
+            connected
+                .iter()
+                .map(|monitor| crop::Target {
+                    id: monitor.id.clone(),
+                    size: monitor.size(),
+                    name: monitor.name.clone(),
+                    all_screens: true,
+                })
+                .collect()
+        } else {
+            vec![crop::Target {
+                id: monitor.id.clone(),
+                size: monitor.size(),
+                name: monitor.name.clone(),
+                all_screens: false,
+            }]
+        };
+        let initial = selection
+            .video_crops
+            .get(&monitor.id)
+            .copied()
+            .or(selection.crop);
         let owner = self
             .gallery_window
             .as_ref()
@@ -2190,15 +2323,17 @@ impl App {
             owner,
             self.owner,
             &selection.path,
-            selection.crop,
+            initial,
             selection.crop_lock,
             COLORREF(unsafe { GetSysColor(COLOR_BACKGROUND) }),
             crop::Target {
                 id: monitor.id.clone(),
                 size: monitor.size(),
                 name: monitor.name.clone(),
-                all_screens: selection.target.is_none(),
+                all_screens,
             },
+            targets,
+            selection.video_crops.clone(),
         )?);
         Ok(())
     }
@@ -2218,9 +2353,19 @@ impl App {
         };
         self.crop_window = None;
         let Some(selection) = selection else { return };
+        if !selection.target.all_screens
+            && !monitors::enumerate().is_ok_and(|monitors| {
+                monitors
+                    .iter()
+                    .any(|monitor| monitor.id == selection.target.id)
+            })
+        {
+            self.gallery_feedback("目标显示器已断开，请重新打开裁剪。");
+            return;
+        }
         let result = picture::source_identity(&selection.path);
         if result.as_ref().is_err() || result.ok().as_ref() != Some(&selection.source_id) {
-            self.gallery_feedback("源图片已更改，请重新打开裁剪。");
+            self.gallery_feedback("源文件已更改，请重新打开裁剪。");
             return;
         }
         if let Some(window) = &mut self.gallery_window {
@@ -2229,6 +2374,8 @@ impl App {
                 selection.crop,
                 selection.lock_ratio,
                 (!selection.target.all_screens).then_some(selection.target.id.as_str()),
+                &selection.source_id,
+                &selection.monitor_crops,
             );
         }
     }
@@ -2238,16 +2385,56 @@ impl App {
         if !path.is_file() {
             return Err(Error::new(E_INVALIDARG, "源文件已移动或删除，请重新选择。"));
         }
+        self.cancel_startup_restore();
         if is_video(&path) {
+            let source_id = picture::source_identity(&path)?;
+            if selection.video_mode == config::VideoDisplayMode::Manual
+                && selection
+                    .video_crop_source_id
+                    .as_deref()
+                    .is_some_and(|saved| saved != source_id)
+            {
+                return Err(Error::new(
+                    E_INVALIDARG,
+                    "视频文件已更改，请重新打开裁剪并确认选区。",
+                ));
+            }
+            let crop_is_current =
+                selection.video_crop_source_id.as_deref() == Some(source_id.as_str());
             let mut candidate = self.settings.clone();
             candidate.video.target = selection
                 .target
-                .map_or(config::VideoTarget::All, config::VideoTarget::Monitor);
+                .as_ref()
+                .map_or(config::VideoTarget::All, |id| {
+                    config::VideoTarget::Monitor(id.clone())
+                });
             candidate.video.mute = selection.mute;
             candidate.video.loop_playback = selection.looping;
             candidate.video.display_mode = selection.video_mode;
+            candidate.video.crop_lock_to_monitor = selection.crop_lock;
             candidate.video.volume = selection.volume;
             candidate.video.audio_monitor = selection.audio_monitor;
+            candidate.video.crop = if selection.video_mode == config::VideoDisplayMode::Manual {
+                Some(if crop_is_current {
+                    selection
+                        .target
+                        .as_deref()
+                        .and_then(|id| selection.video_crops.get(id).copied())
+                        .or(selection.crop)
+                        .unwrap_or(config::CropRect::FULL)
+                } else {
+                    config::CropRect::FULL
+                })
+            } else {
+                None
+            };
+            candidate.video.crop_overrides =
+                if crop_is_current && selection.video_mode == config::VideoDisplayMode::Manual {
+                    selection.video_crops
+                } else {
+                    Default::default()
+                };
+            candidate.video.crop_source_id = candidate.video.crop.map(|_| source_id);
             self.apply_candidate(path, candidate)?;
             if self.videos.loading() {
                 self.videos.report_pending();
@@ -2491,6 +2678,7 @@ impl App {
         if !confirmed {
             return;
         }
+        self.cancel_startup_restore();
         let reset = (|| {
             let locations = self
                 .locations
@@ -2554,13 +2742,24 @@ impl App {
         }
     }
 
-    fn apply(&mut self, path: PathBuf) {
+    fn apply(&mut self, path: PathBuf) -> Result<()> {
         if is_video(&path) {
-            if let Err(error) = self.stage_video(path, self.settings.clone(), true) {
-                show_error(self.owner, "无法恢复视频壁纸。", &error);
-            }
+            self.stage_video(path, self.settings.clone(), true)
         } else {
-            self.apply_with_origin(path, false);
+            let mut candidate = self.settings.clone();
+            let same_media = candidate
+                .current_media
+                .as_ref()
+                .is_some_and(|media| Path::new(&media.path) == path);
+            if !same_media {
+                candidate.image.crop = None;
+                candidate.image.crop_source_id = None;
+                candidate.image.crop_monitor_id = None;
+                if candidate.image.mode == config::ImageDisplayMode::Crop {
+                    candidate.image.mode = config::ImageDisplayMode::Fill;
+                }
+            }
+            self.apply_candidate(path, candidate)
         }
     }
 
@@ -2580,6 +2779,18 @@ impl App {
             if candidate.image.mode == config::ImageDisplayMode::Crop {
                 candidate.image.mode = config::ImageDisplayMode::Fill;
             }
+        }
+        if is_video(&path)
+            && !self
+                .settings
+                .current_media
+                .as_ref()
+                .is_some_and(|media| Path::new(&media.path) == path)
+        {
+            candidate.video.crop = None;
+            candidate.video.crop_source_id = None;
+            candidate.video.crop_overrides.clear();
+            candidate.video.display_mode = config::VideoDisplayMode::Fill;
         }
         if let Err(error) = self.apply_candidate(path, candidate) {
             show_error(self.owner, "无法应用壁纸；当前有效壁纸保持不变。", &error);
@@ -2819,28 +3030,37 @@ fn run() -> Result<()> {
         videos: video_registry::VideoRegistry::default(),
         picture_preview: None,
         notifications: None,
+        startup_restore_at: None,
+        startup_restore_attempts: 0,
+        startup_restore_path: None,
+        startup_restore_slideshow: false,
+        startup_restore_in_flight: false,
+        startup_check_at: None,
+        startup_check_attempts: 0,
     };
     let first_run = matches!(load_result, config::LoadResult::Missing(_));
     if first_run {
         app.save_settings();
     }
-    if let config::LoadResult::Recovered(_, message) = load_result {
-        let detail = Error::new(E_FAIL, message);
+    if let config::LoadResult::Recovered(_, message) = &load_result {
+        let detail = Error::new(E_FAIL, message.clone());
         show_error(owner, "LightShade 配置需要恢复。", &detail);
+        // 保留损坏文件备份后写入恢复配置，避免每次启动重复提示。
+        app.save_settings();
+    } else if !first_run
+        && app
+            .locations
+            .as_ref()
+            .is_some_and(config::Paths::needs_migration)
+    {
+        app.save_settings();
     }
     match path {
         Some(path) => app.apply_manual(path),
         None if app.settings.per_monitor_images => {
-            match app.restore_monitor_images() {
-                Ok(warnings) if !warnings.is_empty() => show_error(
-                    owner,
-                    "显示器图片恢复提示。",
-                    &Error::new(E_FAIL, warnings.join("\n")),
-                ),
-                Err(error) => show_error(owner, "无法恢复显示器图片。", &error),
-                _ => {}
-            }
-            app.restore_monitor_videos();
+            // 登录阶段资源管理器和桌面壁纸服务可能尚未就绪，延迟恢复并在失败时重试，
+            // 避免启动时先弹出错误而随后又正常进入。
+            app.startup_restore_at = Some(Instant::now() + Duration::from_secs(2));
         }
         None => {
             let restored = app
@@ -2849,11 +3069,11 @@ fn run() -> Result<()> {
                 .as_ref()
                 .map(|media| PathBuf::from(&media.path));
             if let Some(path) = restored.filter(|path| path.is_file()) {
-                app.apply(path);
+                app.startup_restore_path = Some(path);
+                app.startup_restore_at = Some(Instant::now() + Duration::from_secs(2));
             } else if app.settings.slideshow.running {
-                if let Err(error) = app.advance_slide() {
-                    show_error(owner, "无法恢复轮播。", &error);
-                }
+                app.startup_restore_slideshow = true;
+                app.startup_restore_at = Some(Instant::now() + Duration::from_secs(2));
             } else {
                 if app.settings.current_media.is_some() {
                     let detail = Error::new(
@@ -2866,17 +3086,8 @@ fn run() -> Result<()> {
         }
     }
 
-    if app.settings.startup_enabled
-        && startup::status().is_ok_and(|s| s != startup::Status::Enabled)
-    {
-        show_error(
-            owner,
-            "开机启动需要修复。",
-            &Error::new(
-                E_FAIL,
-                "程序位置或启动快捷方式已改变。打开设置，保留勾选“登录 Windows 后自动启动”，点击“保存设置”即可修复。",
-            ),
-        );
+    if app.settings.startup_enabled {
+        app.startup_check_at = Some(Instant::now() + Duration::from_secs(2));
     }
     if open_settings {
         app.open_settings();
@@ -2936,6 +3147,102 @@ fn run() -> Result<()> {
         }
         app.finish_gallery_import();
         let events = PENDING.replace(Pending::EMPTY);
+        let user_activity = events.choose
+            || events.open_gallery
+            || events.menu_at.is_some()
+            || events.gallery_action
+            || events.library_action
+            || events.image_mode.is_some()
+            || events.crop_complete.is_some()
+            || events.display_changed
+            || events.shell_changed;
+        if !app.settings.startup_enabled {
+            app.startup_check_at = None;
+            app.startup_check_attempts = 0;
+        }
+        if app.startup_check_at.is_some_and(|at| Instant::now() >= at) {
+            app.startup_check_attempts = app.startup_check_attempts.saturating_add(1);
+            let result = startup::status().and_then(|status| {
+                if status == startup::Status::Enabled {
+                    Ok(())
+                } else {
+                    startup::set_enabled(true)
+                }
+            });
+            match result {
+                Ok(()) => {
+                    app.startup_check_at = None;
+                    app.startup_check_attempts = 0;
+                }
+                Err(_) if app.startup_check_attempts < 5 => {
+                    app.startup_check_at = Some(Instant::now() + Duration::from_secs(2));
+                }
+                Err(error) => {
+                    app.startup_check_at = None;
+                    show_error(owner, "开机启动快捷方式无法自动修复。", &error);
+                }
+            }
+        }
+        if !user_activity
+            && app
+                .startup_restore_at
+                .is_some_and(|at| Instant::now() >= at)
+        {
+            app.startup_restore_at = None;
+            app.startup_restore_attempts = app.startup_restore_attempts.saturating_add(1);
+            if app.settings.per_monitor_images {
+                match app.restore_monitor_images() {
+                    Err(error) => {
+                        app.retry_startup_restore("无法恢复显示器图片。", &error);
+                    }
+                    Ok(warnings) => {
+                        let retryable = warnings
+                            .iter()
+                            .any(|warning| warning.contains("恢复失败，保留原壁纸："));
+                        if retryable {
+                            if app.startup_restore_attempts < 5 {
+                                app.startup_restore_at =
+                                    Some(Instant::now() + Duration::from_secs(2));
+                            } else {
+                                app.startup_restore_attempts = 0;
+                                show_notice(
+                                    owner,
+                                    &format!("部分显示器图片未能恢复\n\n{}", warnings.join("\n")),
+                                );
+                            }
+                        } else {
+                            app.startup_restore_attempts = 0;
+                            if !warnings.is_empty() {
+                                show_notice(
+                                    owner,
+                                    &format!("显示器布局提示\n\n{}", warnings.join("\n")),
+                                );
+                            }
+                            app.restore_monitor_videos();
+                        }
+                    }
+                }
+            } else if let Some(path) = app.startup_restore_path.clone() {
+                match app.apply(path.clone()) {
+                    Err(error) => app.retry_startup_restore("无法恢复上次壁纸。", &error),
+                    Ok(()) if is_video(&path) && app.videos.loading() => {
+                        app.startup_restore_in_flight = true;
+                    }
+                    Ok(()) => {
+                        app.startup_restore_path = None;
+                        app.startup_restore_attempts = 0;
+                    }
+                }
+            } else if app.startup_restore_slideshow {
+                match app.advance_slide() {
+                    Ok(()) => {
+                        app.startup_restore_slideshow = false;
+                        app.startup_restore_attempts = 0;
+                    }
+                    Err(error) => app.retry_startup_restore("无法恢复轮播。", &error),
+                }
+            }
+        }
         let action = if let Some(point) = events.menu_at {
             tray.menu(
                 app.videos.has_video().then(|| app.videos.manually_paused()),
@@ -2957,6 +3264,7 @@ fn run() -> Result<()> {
             Action::Library => app.open_library(),
             Action::Gallery => app.open_gallery(),
             Action::Next => {
+                app.cancel_startup_restore();
                 if let Err(error) = app.advance_slide() {
                     show_error(app.owner, "无法切换轮播图片。", &error);
                 }
@@ -2988,17 +3296,20 @@ fn run() -> Result<()> {
             app.finish_crop(result, window);
         }
         if events.shell_changed {
+            tray.shell_restarted();
+        } else {
             let _ = tray.add();
         }
-        if (events.display_changed || events.shell_changed) && app.settings.per_monitor_images {
-            match app.restore_monitor_images() {
-                Ok(warnings) if !warnings.is_empty() => show_error(
-                    owner,
-                    "显示器布局已改变。",
-                    &Error::new(E_FAIL, warnings.join("\n")),
-                ),
-                Err(error) => show_error(owner, "显示器图片恢复失败。", &error),
-                _ => {}
+        if events.display_changed || events.shell_changed {
+            if app.settings.per_monitor_images {
+                // 显示器或资源管理器刚切换时，桌面壁纸服务可能短暂不可用，统一延迟恢复。
+                app.startup_restore_attempts = 0;
+                app.startup_restore_in_flight = false;
+                app.startup_restore_at = Some(Instant::now() + Duration::from_secs(2));
+            } else if app.startup_restore_path.is_some() {
+                app.startup_restore_attempts = 0;
+                app.startup_restore_in_flight = false;
+                app.startup_restore_at = Some(Instant::now() + Duration::from_secs(2));
             }
         }
         if events.display_changed
@@ -3044,7 +3355,9 @@ fn run() -> Result<()> {
         {
             app.update_or_pause();
         }
-        app.rotation_tick(events.slideshow_timer);
+        if app.startup_restore_at.is_none() && !app.startup_restore_in_flight {
+            app.rotation_tick(events.slideshow_timer);
+        }
         app.refresh_library();
         let state = app.playback_state();
         tray.set_state(state);

@@ -91,6 +91,9 @@ pub struct Selection {
     pub mode: ImageDisplayMode,
     pub crop: Option<CropRect>,
     pub crop_lock: bool,
+    pub video_crop_source_id: Option<String>,
+    /// 当前视频草稿中已配置的逐显示器选区。
+    pub video_crops: HashMap<String, CropRect>,
     pub mute: bool,
     pub looping: bool,
     pub video_mode: VideoDisplayMode,
@@ -451,15 +454,44 @@ impl Gallery {
         }
     }
 
-    pub fn set_crop(&mut self, path: &Path, crop: CropRect, lock: bool, target: Option<&str>) {
+    /// 将裁切结果写回当前草稿，并记录视频来源和逐屏选区以便应用时复核。
+    pub fn set_crop(
+        &mut self,
+        path: &Path,
+        crop: CropRect,
+        lock: bool,
+        target: Option<&str>,
+        source_id: &str,
+        video_crops: &HashMap<String, CropRect>,
+    ) {
         let mut state = self.state.borrow_mut();
+        let primary_id = state
+            .monitors
+            .iter()
+            .find(|monitor| monitor.primary)
+            .map(|monitor| monitor.id.clone());
         if state.target.as_deref() == target
             && let Some(draft) = state.draft.as_mut()
             && same_path(&draft.path, path)
         {
-            draft.mode = ImageDisplayMode::Crop;
-            draft.crop = Some(crop);
+            if crate::is_video(path) {
+                draft.video_mode = VideoDisplayMode::Manual;
+                draft.video_crops.clone_from(video_crops);
+                if let Some(id) = target {
+                    draft.video_crops.insert(id.to_owned(), crop);
+                    draft.crop = Some(crop);
+                } else {
+                    draft.crop = primary_id
+                        .as_ref()
+                        .and_then(|id| draft.video_crops.get(id).copied())
+                        .or(Some(crop));
+                }
+            } else {
+                draft.mode = ImageDisplayMode::Crop;
+                draft.crop = Some(crop);
+            }
             draft.crop_lock = lock;
+            draft.video_crop_source_id = crate::is_video(path).then(|| source_id.to_owned());
             state.message = "裁剪已更新。".into();
             state.sync(self.hwnd);
         }
@@ -805,6 +837,7 @@ fn current_on<'a>(
 }
 
 fn draft_for(settings: &Settings, path: PathBuf, target: Option<String>) -> Selection {
+    let video_file = crate::is_video(&path);
     let assignment = (settings.per_monitor_images || crate::is_video(&path))
         .then(|| {
             settings.monitor_assignments.iter().find(|a| {
@@ -839,6 +872,47 @@ fn draft_for(settings: &Settings, path: PathBuf, target: Option<String>) -> Sele
     let video = assignment
         .and_then(|assignment| assignment.video.as_ref())
         .unwrap_or(&settings.video);
+    let source_id = video_file
+        .then(|| crate::picture::source_identity(&path).ok())
+        .flatten();
+    let mut video_crops = HashMap::new();
+    if let Some(source_id) = source_id.as_deref() {
+        if video.crop_source_id.as_deref() == Some(source_id) {
+            video_crops.extend(
+                video
+                    .crop_overrides
+                    .iter()
+                    .filter_map(|(id, crop)| crop.clamped().map(|crop| (id.clone(), crop))),
+            );
+        }
+        for assignment in &settings.monitor_assignments {
+            let Some(saved) = assignment.video.as_ref() else {
+                continue;
+            };
+            if assignment
+                .media_path
+                .as_deref()
+                .is_some_and(|saved_path| same_path(Path::new(saved_path), &path))
+                && saved.crop_source_id.as_deref() == Some(source_id)
+                && let Some(crop) = saved.crop.and_then(CropRect::clamped)
+            {
+                video_crops.insert(assignment.id.clone(), crop);
+            }
+        }
+    }
+    let video_crop = source_id
+        .as_deref()
+        .zip(video.crop_source_id.as_deref())
+        .filter(|(current, saved)| current == saved)
+        .and(video.crop);
+    let video_mode = if video.display_mode == VideoDisplayMode::Manual
+        && video_crop.is_none()
+        && video_crops.is_empty()
+    {
+        VideoDisplayMode::Fill
+    } else {
+        video.display_mode
+    };
     Selection {
         path,
         target,
@@ -847,11 +921,19 @@ fn draft_for(settings: &Settings, path: PathBuf, target: Option<String>) -> Sele
         } else {
             image.mode
         },
-        crop: image.crop,
-        crop_lock: image.crop_lock_to_monitor,
+        crop: if video_file { video_crop } else { image.crop },
+        crop_lock: if video_file {
+            video.crop_lock_to_monitor
+        } else {
+            image.crop_lock_to_monitor
+        },
+        video_crop_source_id: (video_mode == VideoDisplayMode::Manual)
+            .then(|| source_id.clone())
+            .flatten(),
+        video_crops,
         mute: video.mute,
         looping: video.loop_playback,
-        video_mode: video.display_mode,
+        video_mode,
         volume: video.volume,
         audio_monitor: video.audio_monitor.clone(),
     }
@@ -878,16 +960,26 @@ fn apply_caption(target: Option<&str>, monitors: &[Monitor]) -> String {
     }
 }
 
-fn screen_crop(source_size: (u32, u32), monitor_size: (u32, u32), draft: &Selection) -> CropRect {
+fn screen_crop(
+    source_size: (u32, u32),
+    monitor_size: (u32, u32),
+    draft: &Selection,
+    source_aspect: Option<f64>,
+) -> CropRect {
     let crop = draft
         .crop
         .and_then(CropRect::clamped)
         .unwrap_or(CropRect::FULL);
     if draft.crop_lock {
-        crop.fit_aspect(crate::crop_geometry::normalized_aspect(
-            source_size,
-            monitor_size,
-        ))
+        let aspect = source_aspect
+            .filter(|aspect| aspect.is_finite() && *aspect > 0.0)
+            .map_or_else(
+                || crate::crop_geometry::normalized_aspect(source_size, monitor_size),
+                |source| {
+                    (monitor_size.0.max(1) as f64 / monitor_size.1.max(1) as f64 / source) as f32
+                },
+            );
+        crop.fit_aspect(aspect)
     } else {
         crop
     }
@@ -903,17 +995,38 @@ fn preview_transform(
         ImageDisplayMode::Fit => (CropRect::FULL, DWPOS_FIT),
         ImageDisplayMode::Stretch => (CropRect::FULL, DWPOS_STRETCH),
         ImageDisplayMode::Crop => (
-            screen_crop(picture.source_size(), monitor_size, draft),
+            screen_crop(picture.source_size(), monitor_size, draft, None),
             DWPOS_FIT,
         ),
         _ => (CropRect::FULL, DWPOS_FILL),
     }
 }
 
-fn paint_preview(dc: HDC, picture: &Picture, draft: &Selection, frame: RECT, target: (u32, u32)) {
+fn paint_preview(
+    dc: HDC,
+    picture: &Picture,
+    draft: &Selection,
+    frame: RECT,
+    target: (u32, u32),
+    source_aspect: Option<f64>,
+) {
     if crate::is_video(&draft.path) {
         picture::fill(dc, frame, crate::desktop::background_color());
         let source_size = picture.source_size();
+        if draft.video_mode == VideoDisplayMode::Manual {
+            let crop = screen_crop(source_size, target, draft, source_aspect);
+            let source_aspect = source_aspect
+                .filter(|aspect| aspect.is_finite() && *aspect > 0.0)
+                .unwrap_or_else(|| source_size.0.max(1) as f64 / source_size.1.max(1) as f64);
+            let crop_aspect = crop.width as f64 / crop.height as f64 * source_aspect;
+            picture.paint_mode(
+                dc,
+                crop,
+                aspect_frame_ratio(frame, crop_aspect),
+                DWPOS_STRETCH,
+            );
+            return;
+        }
         if let Some((source, dest)) = crate::video::layout_rects(
             rect(0, 0, target.0 as i32, target.1 as i32),
             source_size.0,
@@ -953,26 +1066,29 @@ fn paint_preview(dc: HDC, picture: &Picture, draft: &Selection, frame: RECT, tar
     }
 }
 
-fn zoom_crop(crop: CropRect, wheel: i16) -> CropRect {
+fn zoom_crop(crop: CropRect, wheel: i16, anchor: (f32, f32)) -> CropRect {
     let amount = 1.14_f32.powf(-f32::from(wheel) / 120.0);
     let max = 1.0 / f32::max(crop.width, crop.height);
     let min = (0.04 / f32::min(crop.width, crop.height)).min(max);
     let scale = amount.clamp(min, max);
     let width = (crop.width * scale).min(1.0);
     let height = (crop.height * scale).min(1.0);
+    let horizontal = ((anchor.0 - crop.x) / crop.width).clamp(0.0, 1.0);
+    let vertical = ((anchor.1 - crop.y) / crop.height).clamp(0.0, 1.0);
     CropRect {
-        x: (crop.x + (crop.width - width) * 0.5).clamp(0.0, 1.0 - width),
-        y: (crop.y + (crop.height - height) * 0.5).clamp(0.0, 1.0 - height),
+        x: (anchor.0 - horizontal * width).clamp(0.0, 1.0 - width),
+        y: (anchor.1 - vertical * height).clamp(0.0, 1.0 - height),
         width,
         height,
     }
 }
 
-const VIDEO_MODES: [VideoDisplayMode; 4] = [
+const VIDEO_MODES: [VideoDisplayMode; 5] = [
     VideoDisplayMode::Fill,
     VideoDisplayMode::Fit,
     VideoDisplayMode::Center,
     VideoDisplayMode::Stretch,
+    VideoDisplayMode::Manual,
 ];
 
 const MODES: [ImageDisplayMode; 4] = [
@@ -1054,32 +1170,123 @@ impl State {
 
     fn current_crop(&self, hwnd: HWND, cursor: POINT) -> Option<(RECT, CropRect)> {
         let draft = self.draft.as_ref()?;
-        if draft.mode != ImageDisplayMode::Crop || crate::is_video(&draft.path) {
+        let video = crate::is_video(&draft.path);
+        if (video && draft.video_mode != VideoDisplayMode::Manual)
+            || (!video && draft.mode != ImageDisplayMode::Crop)
+        {
             return None;
         }
-        let image = self.picture(&draft.path)?;
+        let source_aspect = if video {
+            Some(self.main_video.as_ref()?.surface.as_ref()?.aspect_ratio()?)
+        } else {
+            None
+        };
+        let source_size = self
+            .picture(&draft.path)
+            .map(Picture::source_size)
+            .or_else(|| video.then_some((16, 9)))?;
+        let mut preview_draft = draft.clone();
+        if video
+            && let Some(crop) = self
+                .preview_monitor()
+                .and_then(|monitor| draft.video_crops.get(&monitor.id).copied())
+        {
+            preview_draft.crop = Some(crop);
+        }
         let target = self.preview_size();
         let frame = aspect_frame(self.layout(hwnd).preview, target);
         if (frame.left..frame.right).contains(&cursor.x)
             && (frame.top..frame.bottom).contains(&cursor.y)
         {
-            Some((frame, screen_crop(image.source_size(), target, draft)))
+            Some((
+                frame,
+                screen_crop(source_size, target, &preview_draft, source_aspect),
+            ))
         } else {
             None
         }
     }
 
+    /// 更新当前预览的裁剪草稿，视频按显示器隔离并立即刷新画面。
+    fn set_preview_crop(&mut self, hwnd: HWND, crop: CropRect) {
+        let Some(draft) = self.draft.as_ref() else {
+            return;
+        };
+        let video = crate::is_video(&draft.path);
+        let monitor_id = self.preview_monitor().map(|monitor| monitor.id.clone());
+        let current = if video {
+            monitor_id
+                .as_ref()
+                .and_then(|id| draft.video_crops.get(id).copied())
+                .or(draft.crop)
+        } else {
+            draft.crop
+        };
+        if current == Some(crop) {
+            return;
+        }
+        let source_id = if video && draft.video_crop_source_id.is_none() {
+            match picture::source_identity(&draft.path) {
+                Ok(source_id) => Some(source_id),
+                Err(_) => {
+                    self.message = "视频文件无法读取，请重新选择。".into();
+                    redraw(hwnd);
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+        let source_aspect = self
+            .main_video
+            .as_ref()
+            .and_then(|video| video.surface.as_ref())
+            .and_then(crate::media_surface::VideoSurface::aspect_ratio);
+        let source_size = self
+            .picture(&draft.path)
+            .map(Picture::source_size)
+            .unwrap_or((16, 9));
+        let other_crops: Vec<_> = if video {
+            self.monitors
+                .iter()
+                .filter(|monitor| !draft.video_crops.contains_key(&monitor.id))
+                .map(|monitor| {
+                    (
+                        monitor.id.clone(),
+                        screen_crop(source_size, monitor.size(), draft, source_aspect),
+                    )
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let draft = self.draft.as_mut().unwrap();
+        draft.crop = Some(crop);
+        if video {
+            draft.video_crops.extend(other_crops);
+            if let Some(id) = monitor_id {
+                draft.video_crops.insert(id, crop);
+            }
+            if source_id.is_some() {
+                draft.video_crop_source_id = source_id;
+            }
+            if let Some(surface) = self
+                .main_video
+                .as_ref()
+                .and_then(|video| video.surface.as_ref())
+            {
+                let _ = surface.set_crop(Some(crop));
+            }
+        }
+        redraw(hwnd);
+    }
+
     fn pan_preview(&mut self, hwnd: HWND, cursor: POINT) {
-        if let Some(pan) = &self.pan
-            && let Some(draft) = self.draft.as_mut()
-        {
+        if let Some(pan) = &self.pan {
             let dx = (pan.start.x - cursor.x) as f32 / width(pan.frame).max(1) as f32;
             let dy = (pan.start.y - cursor.y) as f32 / height(pan.frame).max(1) as f32;
             let crop = pan.crop.moved(dx * pan.crop.width, dy * pan.crop.height);
-            if draft.crop != Some(crop) {
-                draft.crop = Some(crop);
-                redraw(hwnd);
-            }
+            self.set_preview_crop(hwnd, crop);
         }
     }
 
@@ -1443,7 +1650,12 @@ impl State {
             .main_video
             .as_ref()
             .is_none_or(|video| video.path != draft.path || video.stamp != stamp);
-        let bounds = self.layout(hwnd).preview;
+        let preview_bounds = self.layout(hwnd).preview;
+        let bounds = if draft.video_mode == VideoDisplayMode::Manual {
+            aspect_frame(preview_bounds, self.preview_size())
+        } else {
+            preview_bounds
+        };
         if replace {
             // Release the old decoder before creating the next selected preview.
             self.main_video = None;
@@ -1457,7 +1669,7 @@ impl State {
             .ok();
             // Retain a failed attempt until selection/source changes, avoiding retry loops.
             self.main_video = Some(MainVideo {
-                path: draft.path,
+                path: draft.path.clone(),
                 stamp,
                 surface,
             });
@@ -1469,6 +1681,29 @@ impl State {
         {
             let _ = surface.set_bounds(bounds);
             let _ = surface.configure(draft.volume, draft.mute, draft.looping);
+            let crop = if draft.video_mode == VideoDisplayMode::Manual {
+                let monitor_size = self.preview_size();
+                let source_size = self
+                    .picture(&draft.path)
+                    .map(Picture::source_size)
+                    .unwrap_or((16, 9));
+                let mut preview_draft = draft.clone();
+                if let Some(crop) = self
+                    .preview_monitor()
+                    .and_then(|monitor| draft.video_crops.get(&monitor.id).copied())
+                {
+                    preview_draft.crop = Some(crop);
+                }
+                Some(screen_crop(
+                    source_size,
+                    monitor_size,
+                    &preview_draft,
+                    surface.aspect_ratio(),
+                ))
+            } else {
+                None
+            };
+            let _ = surface.set_crop(crop);
             // An inactive gallery yields its audio to the desktop or enlarged viewer.
             let _ = surface.set_suspended(unsafe { GetForegroundWindow() != hwnd });
         }
@@ -1525,6 +1760,7 @@ impl State {
         let draft = self.draft.as_ref();
         let video = draft.is_some_and(|d| crate::is_video(&d.path));
         let image = draft.is_some() && !video;
+        let video_crop = video && draft.is_some_and(|d| d.video_mode == VideoDisplayMode::Manual);
         let mode_row = if video { row - px(40) } else { row };
         positions.push((
             MODE_LABEL,
@@ -1540,8 +1776,15 @@ impl State {
         ));
         positions.push((
             CROP,
-            (image && draft.is_some_and(|d| d.mode == ImageDisplayMode::Crop))
-                .then(|| small(left + px(190), row - px(5), px(98))),
+            (image && draft.is_some_and(|d| d.mode == ImageDisplayMode::Crop) || video_crop).then(
+                || {
+                    if video_crop {
+                        small(left + px(214), bottom - px(108), px(98))
+                    } else {
+                        small(left + px(190), row - px(5), px(98))
+                    }
+                },
+            ),
         ));
         positions.push((MUTE, video.then(|| small(left, row - px(5), px(76)))));
         positions.push((
@@ -1694,9 +1937,9 @@ impl State {
             send(hwnd, MODE, CB_RESETCONTENT, 0);
             if let Some(mode) = control(hwnd, MODE) {
                 for caption in if video {
-                    ["填充", "适应", "居中", "拉伸"]
+                    &(["填充", "适应", "居中", "拉伸", "手动裁剪"] as [&str; 5])[..]
                 } else {
-                    ["填充", "适应", "拉伸", "手动裁剪"]
+                    &(["填充", "适应", "拉伸", "手动裁剪"] as [&str; 4])[..]
                 } {
                     combo_add(mode, caption);
                 }
@@ -2058,15 +2301,25 @@ fn boxed(dc: HDC, bounds: RECT, background: COLORREF, edge: COLORREF, thickness:
 }
 
 fn aspect_frame(bounds: RECT, aspect: (u32, u32)) -> RECT {
-    let inner = picture::fit_inside(
-        (width(bounds), height(bounds)),
-        (aspect.0 as i32, aspect.1 as i32),
-    );
+    aspect_frame_ratio(bounds, aspect.0.max(1) as f64 / aspect.1.max(1) as f64)
+}
+
+fn aspect_frame_ratio(bounds: RECT, aspect: f64) -> RECT {
+    if width(bounds) <= 0 || height(bounds) <= 0 || !aspect.is_finite() || aspect <= 0.0 {
+        return rect(bounds.left, bounds.top, width(bounds), height(bounds));
+    }
+    let (frame_width, frame_height) = if width(bounds) as f64 / height(bounds) as f64 > aspect {
+        (height(bounds) as f64 * aspect, height(bounds) as f64)
+    } else {
+        (width(bounds) as f64, width(bounds) as f64 / aspect)
+    };
+    let frame_width = (frame_width.round() as i32).clamp(1, width(bounds));
+    let frame_height = (frame_height.round() as i32).clamp(1, height(bounds));
     rect(
-        bounds.left + inner.X,
-        bounds.top + inner.Y,
-        inner.Width,
-        inner.Height,
+        bounds.left + (width(bounds) - frame_width) / 2,
+        bounds.top + (height(bounds) - frame_height) / 2,
+        frame_width,
+        frame_height,
     )
 }
 
@@ -2221,7 +2474,21 @@ impl State {
             TEXT,
             false,
         );
-        picture::fill(dc, l.preview, IMAGE_SURFACE);
+        let manual_video = self.draft.as_ref().is_some_and(|draft| {
+            crate::is_video(&draft.path) && draft.video_mode == VideoDisplayMode::Manual
+        });
+        picture::fill(
+            dc,
+            l.preview,
+            if manual_video { PANEL } else { IMAGE_SURFACE },
+        );
+        if manual_video {
+            picture::fill(
+                dc,
+                aspect_frame(l.preview, self.preview_size()),
+                IMAGE_SURFACE,
+            );
+        }
         if let Some(draft) = &self.draft {
             let video = crate::is_video(&draft.path);
             if let Some(picture) = self
@@ -2233,7 +2500,27 @@ impl State {
             {
                 let monitor_aspect = self.preview_size();
                 let screen = aspect_frame(l.preview, monitor_aspect);
-                paint_preview(dc, picture, draft, screen, monitor_aspect);
+                let mut preview_draft = draft.clone();
+                if video
+                    && let Some(crop) = self
+                        .preview_monitor()
+                        .and_then(|monitor| draft.video_crops.get(&monitor.id).copied())
+                {
+                    preview_draft.crop = Some(crop);
+                }
+                let source_aspect = self
+                    .main_video
+                    .as_ref()
+                    .and_then(|video| video.surface.as_ref())
+                    .and_then(crate::media_surface::VideoSurface::aspect_ratio);
+                paint_preview(
+                    dc,
+                    picture,
+                    &preview_draft,
+                    screen,
+                    monitor_aspect,
+                    source_aspect,
+                );
                 if self
                     .selected_preview
                     .as_ref()
@@ -2260,8 +2547,10 @@ impl State {
             }
             if let Some(monitor) = self.preview_monitor() {
                 let (w, h) = monitor.size();
-                let detail = if !video && draft.mode == ImageDisplayMode::Crop {
-                    format!("{w} × {h} · 拖动或滚动调整裁剪")
+                let detail = if (!video && draft.mode == ImageDisplayMode::Crop)
+                    || (video && draft.video_mode == VideoDisplayMode::Manual)
+                {
+                    format!("{w} × {h} · 滚轮缩放 · 拖动位置")
                 } else if self.target.is_none() {
                     format!("全部屏幕 · 以{}为预览 · {w} × {h}", screen_name(monitor))
                 } else {
@@ -2408,7 +2697,13 @@ impl State {
                 let frame = aspect_frame(image, monitor.size());
                 if let Some(picture) = self.picture(Path::new(path)) {
                     let applied = draft_for(&self.settings, path.into(), Some(monitor.id.clone()));
-                    paint_preview(dc, picture, &applied, frame, monitor.size());
+                    let source_aspect = self
+                        .main_video
+                        .as_ref()
+                        .filter(|video| same_path(&video.path, Path::new(path)))
+                        .and_then(|video| video.surface.as_ref())
+                        .and_then(crate::media_surface::VideoSurface::aspect_ratio);
+                    paint_preview(dc, picture, &applied, frame, monitor.size(), source_aspect);
                 } else {
                     self.draw_thumbnail(dc, Path::new(path), frame);
                 }
@@ -2794,11 +3089,16 @@ unsafe extern "system" fn window_proc(
             unsafe {
                 let _ = ScreenToClient(hwnd, &mut cursor);
             }
-            if let Some((_, crop)) = state.current_crop(hwnd, cursor)
-                && let Some(draft) = state.draft.as_mut()
-            {
-                draft.crop = Some(zoom_crop(crop, (wparam.0 >> 16) as i16));
-                redraw(hwnd);
+            if let Some((frame, crop)) = state.current_crop(hwnd, cursor) {
+                let anchor = (
+                    (cursor.x - frame.left) as f32 / width(frame).max(1) as f32,
+                    (cursor.y - frame.top) as f32 / height(frame).max(1) as f32,
+                );
+                let anchor = (
+                    crop.x + anchor.0 * crop.width,
+                    crop.y + anchor.1 * crop.height,
+                );
+                state.set_preview_crop(hwnd, zoom_crop(crop, (wparam.0 >> 16) as i16, anchor));
             }
         }
         WM_GETMINMAXINFO if lparam.0 != 0 => {

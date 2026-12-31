@@ -3,6 +3,7 @@ use crate::{
     monitors::Monitor,
     playback_state::{self, State},
     video,
+    video_failure::FailureDisposition,
     video_group::Playback,
 };
 use std::{
@@ -45,6 +46,7 @@ pub struct Commit {
     pub monitors: Vec<String>,
     pub path: PathBuf,
     pub settings: VideoSettings,
+    pub monitor_settings: Vec<(String, VideoSettings)>,
     pub restoring: bool,
     pub report: bool,
 }
@@ -193,16 +195,28 @@ impl VideoRegistry {
                     return Err(error);
                 }
             }
+            let monitor_settings: Vec<(String, VideoSettings)> = self
+                .slots
+                .iter()
+                .filter(|slot| ids.contains(&slot.monitor))
+                .filter_map(|slot| slot.playback.as_ref())
+                .flat_map(|playback| playback.settings_by_monitor(&settings))
+                .collect();
             self.pending
                 .retain(|p| !p.slots.iter().any(|s| ids.contains(&s.monitor)));
             for s in self.slots.iter_mut().filter(|s| ids.contains(&s.monitor)) {
-                s.settings = settings.clone();
-                s.settings.target = VideoTarget::Monitor(s.monitor.clone());
+                if let Some((_, actual)) = monitor_settings
+                    .iter()
+                    .find(|(monitor, _)| monitor == &s.monitor)
+                {
+                    s.settings = actual.clone();
+                }
             }
             return Ok(Some(Commit {
                 monitors: ids,
                 path,
                 settings,
+                monitor_settings,
                 restoring,
                 report: false,
             }));
@@ -270,12 +284,20 @@ impl VideoRegistry {
             s.playback.set_paused(pause)?;
             s.playback.show()?;
         }
+        let monitor_settings = pending
+            .slots
+            .iter()
+            .flat_map(|slot| slot.playback.settings_by_monitor(&pending.settings))
+            .collect::<Vec<_>>();
         let pending = self.pending.remove(index);
         let ids: Vec<_> = pending.slots.iter().map(|s| s.monitor.clone()).collect();
         self.slots.retain(|s| !ids.contains(&s.monitor));
         for s in pending.slots {
-            let mut settings = pending.settings.clone();
-            settings.target = VideoTarget::Monitor(s.monitor.clone());
+            let settings = monitor_settings
+                .iter()
+                .find(|(id, _)| id == &s.monitor)
+                .map(|(_, settings)| settings.clone())
+                .unwrap_or_else(|| pending.settings.clone());
             self.slots.push(VideoSlot {
                 monitor: s.monitor,
                 path: pending.path.clone(),
@@ -293,17 +315,20 @@ impl VideoRegistry {
             monitors: ids,
             path: pending.path,
             settings: pending.settings,
+            monitor_settings,
             restoring: pending.restoring,
             report: pending.report,
         }))
     }
-    pub fn fail(&mut self, id: usize) -> Option<bool> {
+    /// 标记媒体失败，并说明是否应当提示用户或等待重试。
+    pub fn fail(&mut self, id: usize) -> Option<FailureDisposition> {
         if let Some(i) = self
             .pending
             .iter()
             .position(|p| p.slots.iter().any(|s| s.playback.contains(id)))
         {
             let pending = self.pending.remove(i);
+            let mut retrying = false;
             if pending.restoring {
                 for s in self
                     .slots
@@ -313,9 +338,16 @@ impl VideoRegistry {
                     s.attempts = s.attempts.saturating_add(1);
                     s.failed = s.attempts >= 5;
                     s.retry_at = Instant::now() + Duration::from_secs(2);
+                    retrying |= !s.failed;
                 }
             }
-            return Some(pending.report);
+            return Some(if pending.report {
+                FailureDisposition::Report
+            } else if retrying {
+                FailureDisposition::Retrying
+            } else {
+                FailureDisposition::Failed
+            });
         }
         if let Some(s) = self
             .slots
@@ -327,7 +359,7 @@ impl VideoRegistry {
                 let _ = p.mute_all();
             }
             s.failed = true;
-            return Some(false);
+            return Some(FailureDisposition::Failed);
         }
         None // Events from replaced players never affect new slots.
     }

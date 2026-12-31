@@ -1,8 +1,8 @@
-use std::cell::Cell;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
+use std::{cell::Cell, collections::HashMap};
 
 use serde::{Deserialize, Serialize};
 use windows::Win32::Storage::FileSystem::{
@@ -10,7 +10,7 @@ use windows::Win32::Storage::FileSystem::{
 };
 use windows::core::PCWSTR;
 
-pub const CONFIG_VERSION: u32 = 3;
+pub const CONFIG_VERSION: u32 = 4;
 const MAX_CONFIG_BYTES: usize = 8 * 1024 * 1024;
 const APP_DIRECTORY: &str = "LightShade";
 const CONFIG_FILE: &str = "settings.json";
@@ -104,7 +104,7 @@ pub struct CropRect {
     pub height: f32,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct VideoSettings {
     #[serde(default = "default_true")]
     pub loop_playback: bool,
@@ -122,6 +122,18 @@ pub struct VideoSettings {
     pub volume: u8,
     #[serde(default)]
     pub audio_monitor: Option<String>,
+    /// 视频画幅内按归一化坐标保存的选区。
+    #[serde(default)]
+    pub crop: Option<CropRect>,
+    /// 选区所属视频文件的身份标识。
+    #[serde(default)]
+    pub crop_source_id: Option<String>,
+    /// 应用到不同屏幕时是否保持屏幕宽高比例。
+    #[serde(default = "default_true")]
+    pub crop_lock_to_monitor: bool,
+    /// 当前会话中每台显示器的临时裁切草稿，不写入配置文件。
+    #[serde(skip)]
+    pub crop_overrides: HashMap<String, CropRect>,
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -132,6 +144,7 @@ pub enum VideoDisplayMode {
     Fit,
     Center,
     Stretch,
+    Manual,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -154,6 +167,10 @@ impl Default for VideoSettings {
             display_mode: VideoDisplayMode::Fill,
             volume: default_volume(),
             audio_monitor: None,
+            crop: None,
+            crop_source_id: None,
+            crop_lock_to_monitor: true,
+            crop_overrides: HashMap::new(),
         }
     }
 }
@@ -372,7 +389,7 @@ fn normalize_rotation_paths(paths: &mut Vec<String>, last_path: &mut Option<Stri
 
 fn normalize(settings: &mut Settings) {
     settings.recent_media.truncate(MAX_RECENT_MEDIA);
-    settings.video.volume = settings.video.volume.min(100);
+    normalize_video(&mut settings.video);
     let slideshow = &mut settings.slideshow;
     slideshow.interval_seconds = slideshow.interval_seconds.clamp(5, 86400);
     // Keep the current manual image's position when non-images before it are removed.
@@ -392,7 +409,7 @@ fn normalize(settings: &mut Settings) {
     }
     for assignment in &mut settings.monitor_assignments {
         if let Some(video) = &mut assignment.video {
-            video.volume = video.volume.min(100);
+            normalize_video(video);
         }
         if let Some(rotation) = &mut assignment.rotation {
             normalize_rotation_paths(&mut rotation.paths, &mut rotation.last_path);
@@ -403,6 +420,37 @@ fn normalize(settings: &mut Settings) {
     }
 }
 
+/// 校验视频裁切数据，避免旧配置或失效来源触发错误裁切。
+fn normalize_video(video: &mut VideoSettings) {
+    video.volume = video.volume.min(100);
+    if let Some(crop) = video.crop.and_then(CropRect::clamped) {
+        video.crop = Some(crop);
+    } else {
+        video.crop = None;
+        video.crop_source_id = None;
+        video.crop_overrides.clear();
+        if video.display_mode == VideoDisplayMode::Manual {
+            video.display_mode = VideoDisplayMode::Fill;
+        }
+    }
+    if video.display_mode == VideoDisplayMode::Manual
+        && video.crop_source_id.as_deref().is_none_or(str::is_empty)
+    {
+        video.crop = None;
+        video.crop_source_id = None;
+        video.crop_overrides.clear();
+        video.display_mode = VideoDisplayMode::Fill;
+    }
+    video.crop_overrides.retain(|_, crop| {
+        if let Some(normalized) = (*crop).clamped() {
+            *crop = normalized;
+            true
+        } else {
+            false
+        }
+    });
+}
+
 #[derive(Clone)]
 pub struct Paths {
     pub data_dir: PathBuf,
@@ -410,6 +458,13 @@ pub struct Paths {
     pub cache_dir: PathBuf,
     pub thumb_dir: PathBuf,
     preserve_original: Cell<bool>,
+}
+
+impl Paths {
+    /// 判断当前有效配置是否需要完成版本迁移保存。
+    pub fn needs_migration(&self) -> bool {
+        self.preserve_original.get()
+    }
 }
 
 pub fn paths() -> io::Result<Paths> {

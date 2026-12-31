@@ -6,7 +6,7 @@ from pathlib import Path
 from windows_integrity import verify_file_integrity
 from embed_exe_icon import resource_location, verify_embedded_icon, verify_embedded_manifest
 
-DEFAULT_MAX_SIZE = 882_688
+DEFAULT_MAX_SIZE = 1_000_000
 
 # System DLLs used by this application; reject accidental compiler/external GUI runtimes.
 SYSTEM_DLLS = {

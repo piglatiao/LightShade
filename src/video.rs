@@ -1,4 +1,4 @@
-use crate::config::VideoDisplayMode;
+use crate::config::{CropRect, VideoDisplayMode};
 use std::{
     os::windows::ffi::OsStrExt,
     path::Path,
@@ -112,6 +112,30 @@ impl Video {
     pub fn id(&self) -> usize {
         self.id
     }
+
+    /// 读取视频显示比例，优先使用 Media Foundation 返回的画面比例。
+    pub fn display_aspect_ratio(&self) -> Option<f64> {
+        unsafe {
+            if !self.engine.HasVideo().as_bool() {
+                return None;
+            }
+            let (mut native_width, mut native_height) = (0, 0);
+            self.engine
+                .GetNativeVideoSize(Some(&mut native_width), Some(&mut native_height))
+                .ok()?;
+            let (mut aspect_width, mut aspect_height) = (0, 0);
+            self.engine
+                .GetVideoAspectRatio(Some(&mut aspect_width), Some(&mut aspect_height))
+                .ok()?;
+            let (width, height) = if aspect_width > 0 && aspect_height > 0 {
+                (aspect_width, aspect_height)
+            } else {
+                (native_width, native_height)
+            };
+            (width > 0 && height > 0).then_some(width as f64 / height as f64)
+        }
+    }
+
     pub fn set_paused(&self, paused: bool) -> Result<()> {
         unsafe {
             if paused {
@@ -123,6 +147,24 @@ impl Video {
     }
     pub fn restart(&self) -> Result<()> {
         unsafe { self.engine.SetCurrentTime(0.0) }
+    }
+
+    /// 返回播放器当前时间，供同步的视频预览共用时间位置。
+    pub fn current_time(&self) -> f64 {
+        unsafe { self.engine.GetCurrentTime() }
+    }
+
+    /// 返回视频总时长，无法读取时返回零。
+    pub fn duration(&self) -> f64 {
+        unsafe { self.engine.GetDuration() }
+    }
+
+    /// 将播放器定位到指定时间。
+    pub fn seek(&self, seconds: f64) -> Result<()> {
+        if !seconds.is_finite() || seconds < 0.0 {
+            return Err(E_FAIL.into());
+        }
+        unsafe { self.engine.SetCurrentTime(seconds) }
     }
     pub fn configure(&self, looping: bool, mute: bool) -> Result<()> {
         unsafe {
@@ -176,6 +218,59 @@ impl Video {
                 mode,
             ) else {
                 return Ok(());
+            };
+            let border = MFARGB {
+                rgbRed: background.0 as u8,
+                rgbGreen: (background.0 >> 8) as u8,
+                rgbBlue: (background.0 >> 16) as u8,
+                rgbAlpha: 255,
+            };
+            engine_ex.UpdateVideoStream(Some(&source), Some(&dest), Some(&border))
+        }
+    }
+
+    /// 使用归一化源矩形更新目标窗口，保持目标区域比例并裁掉选区外画面。
+    pub fn update_layout_with_crop(
+        &self,
+        hwnd: HWND,
+        crop: CropRect,
+        background: COLORREF,
+    ) -> Result<()> {
+        unsafe {
+            if !self.engine.HasVideo().as_bool() {
+                return Err(MF_E_INVALIDMEDIATYPE.into());
+            }
+            let engine_ex: IMFMediaEngineEx = self.engine.cast()?;
+            let mut client = RECT::default();
+            GetClientRect(hwnd, &mut client)?;
+            let Some(crop) = crop.clamped() else {
+                return self.update_layout_with(hwnd, VideoDisplayMode::Fill, background);
+            };
+            let source_aspect = self
+                .display_aspect_ratio()
+                .filter(|aspect| aspect.is_finite() && *aspect > 0.0)
+                .unwrap_or(1.0);
+            let crop_aspect = crop.width as f64 / crop.height as f64 * source_aspect;
+            let target_width = (client.right - client.left).max(1);
+            let target_height = (client.bottom - client.top).max(1);
+            let target_aspect = target_width as f64 / target_height as f64;
+            let mut dest = client;
+            if crop_aspect > target_aspect {
+                let height =
+                    ((target_width as f64 / crop_aspect).round() as i32).clamp(1, target_height);
+                dest.top += (target_height - height) / 2;
+                dest.bottom = dest.top + height;
+            } else {
+                let width =
+                    ((target_height as f64 * crop_aspect).round() as i32).clamp(1, target_width);
+                dest.left += (target_width - width) / 2;
+                dest.right = dest.left + width;
+            }
+            let source = MFVideoNormalizedRect {
+                left: crop.x,
+                top: crop.y,
+                right: crop.x + crop.width,
+                bottom: crop.y + crop.height,
             };
             let border = MFARGB {
                 rgbRed: background.0 as u8,
@@ -262,7 +357,7 @@ pub fn layout_rects(
             source.right = source.left + shown_width as f32 / native_width as f32;
             source.bottom = source.top + shown_height as f32 / native_height as f32;
         }
-        VideoDisplayMode::Stretch => {}
+        VideoDisplayMode::Stretch | VideoDisplayMode::Manual => {}
     }
     Some((source, dest))
 }

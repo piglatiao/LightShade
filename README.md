@@ -10,7 +10,7 @@
 <p align="center">
   <img src="https://img.shields.io/badge/Rust-Native-DEA584?logo=rust&amp;logoColor=white" alt="Rust Native" />
   <img src="https://img.shields.io/badge/Windows-x64-0078D4" alt="Windows x64" />
-  <img src="https://img.shields.io/badge/Size-862_KiB-0F766E" alt="程序大小 862 KiB" />
+  <img src="https://img.shields.io/badge/Size-902_KiB-0F766E" alt="程序大小 902 KiB" />
 </p>
 
 LightShade 支持图片与视频壁纸、多显示器配置和图片轮播。使用 Rust 编写，直接调用 Windows 原生接口，以精简的单文件程序提供日常壁纸管理功能。
@@ -20,7 +20,7 @@ LightShade 支持图片与视频壁纸、多显示器配置和图片轮播。使
 | 项目 | 说明 |
 | --- | --- |
 | 发布形式 | 单个 `LightShade.exe`，免安装 |
-| 当前体积 | **862 KiB**（882,688 字节，约 0.84 MiB），**不到 1 MB** |
+| 当前体积 | **902 KiB**（923,648 字节，约 0.88 MiB），**不到 1 MB** |
 | 运行平台 | Windows x64 |
 | 运行依赖 | Windows 系统自带的图像与媒体组件 |
 

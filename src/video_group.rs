@@ -1,5 +1,5 @@
 use crate::{
-    config::{VideoDisplayMode, VideoSettings, VideoTarget},
+    config::{CropRect, VideoDisplayMode, VideoSettings, VideoTarget},
     desktop::DesktopWindow,
     monitors::Monitor,
     video::Video,
@@ -16,6 +16,9 @@ use windows::{
 pub struct Playback {
     players: Vec<Player>,
     display_mode: Cell<VideoDisplayMode>,
+    crop: RefCell<Option<CropRect>>,
+    crop_lock_to_monitor: Cell<bool>,
+    crop_overrides: RefCell<std::collections::HashMap<String, CropRect>>,
     audio_monitor: RefCell<Option<String>>,
     pub ready: bool,
     pub paused: bool,
@@ -23,11 +26,62 @@ pub struct Playback {
 }
 struct Player {
     monitor_id: String,
+    target_size: (u32, u32),
     video: Video,
     window: DesktopWindow,
     ready: bool,
     ended: bool,
 }
+
+impl Player {
+    /// 按显示器比例校正锁定比例的裁切选区。
+    fn crop_for_target(&self, crop: CropRect, lock: bool) -> CropRect {
+        if lock {
+            self.video
+                .display_aspect_ratio()
+                .map_or(crop, |source_aspect| {
+                    let target_aspect =
+                        self.target_size.0 as f64 / self.target_size.1.max(1) as f64;
+                    if source_aspect.is_finite() && source_aspect > 0.0 {
+                        crop.fit_aspect((target_aspect / source_aspect) as f32)
+                    } else {
+                        crop
+                    }
+                })
+        } else {
+            crop
+        }
+    }
+
+    /// 根据当前裁切设置更新播放器显示区域。
+    fn update_layout(
+        &self,
+        display_mode: VideoDisplayMode,
+        crop: Option<CropRect>,
+        crop_lock: bool,
+        background: windows::Win32::Foundation::COLORREF,
+    ) -> Result<()> {
+        if display_mode == VideoDisplayMode::Manual {
+            if let Some(crop) = crop {
+                self.video.update_layout_with_crop(
+                    self.window.hwnd(),
+                    self.crop_for_target(crop, crop_lock),
+                    background,
+                )
+            } else {
+                self.video.update_layout_with(
+                    self.window.hwnd(),
+                    VideoDisplayMode::Fill,
+                    background,
+                )
+            }
+        } else {
+            self.video
+                .update_layout_with(self.window.hwnd(), display_mode, background)
+        }
+    }
+}
+
 pub fn targets<'a>(
     monitors: &'a [Monitor],
     target: &VideoTarget,
@@ -70,6 +124,27 @@ pub fn audio_index<'a>(
 }
 
 impl Playback {
+    /// 生成每台显示器实际使用的设置，以便单屏恢复时沿用独立裁切选区。
+    pub fn settings_by_monitor(&self, settings: &VideoSettings) -> Vec<(String, VideoSettings)> {
+        let overrides = self.crop_overrides.borrow();
+        self.players
+            .iter()
+            .map(|player| {
+                let mut current = settings.clone();
+                if current.display_mode == VideoDisplayMode::Manual {
+                    current.crop = overrides
+                        .get(&player.monitor_id)
+                        .copied()
+                        .or(current.crop)
+                        .map(|crop| player.crop_for_target(crop, current.crop_lock_to_monitor));
+                }
+                current.crop_overrides.clear();
+                current.target = VideoTarget::Monitor(player.monitor_id.clone());
+                (player.monitor_id.clone(), current)
+            })
+            .collect()
+    }
+
     pub fn new(
         owner: HWND,
         path: &Path,
@@ -90,6 +165,7 @@ impl Playback {
             video.set_volume(settings.volume)?;
             players.push(Player {
                 monitor_id: monitor.id.clone(),
+                target_size: monitor.size(),
                 video,
                 window,
                 ready: false,
@@ -99,6 +175,9 @@ impl Playback {
         let playback = Self {
             players,
             display_mode: Cell::new(settings.display_mode),
+            crop: RefCell::new(settings.crop),
+            crop_lock_to_monitor: Cell::new(settings.crop_lock_to_monitor),
+            crop_overrides: RefCell::new(settings.crop_overrides.clone()),
             audio_monitor: RefCell::new(settings.audio_monitor.clone()),
             ready: false,
             paused: true,
@@ -117,10 +196,13 @@ impl Playback {
         self.players.iter().all(|p| p.window.is_alive())
     }
     pub fn mark_ready(&mut self, id: usize) -> Result<bool> {
+        let overrides = self.crop_overrides.borrow();
+        let default_crop = *self.crop.borrow();
         if let Some(player) = self.players.iter_mut().find(|p| p.video.id() == id) {
-            player.video.update_layout_with(
-                player.window.hwnd(),
+            player.update_layout(
                 self.display_mode.get(),
+                overrides.get(&player.monitor_id).copied().or(default_crop),
+                self.crop_lock_to_monitor.get(),
                 player.window.background(),
             )?;
             player.ready = true;
@@ -163,6 +245,9 @@ impl Playback {
             p.video.set_volume(settings.volume)?;
         }
         self.display_mode.set(settings.display_mode);
+        *self.crop.borrow_mut() = settings.crop;
+        self.crop_lock_to_monitor.set(settings.crop_lock_to_monitor);
+        *self.crop_overrides.borrow_mut() = settings.crop_overrides.clone();
         *self.audio_monitor.borrow_mut() = settings.audio_monitor.clone();
         self.refresh_layout()?;
         self.apply_audio(settings.mute, settings.audio_monitor.as_deref())
@@ -204,12 +289,20 @@ impl Playback {
 
     pub fn refresh_layout(&self) -> Result<()> {
         let background = crate::desktop::background_color();
+        let overrides = self.crop_overrides.borrow();
         for p in &self.players {
             p.window.set_background(background);
             p.window.resize()?;
             if p.ready {
-                p.video
-                    .update_layout_with(p.window.hwnd(), self.display_mode.get(), background)?;
+                p.update_layout(
+                    self.display_mode.get(),
+                    overrides
+                        .get(&p.monitor_id)
+                        .copied()
+                        .or(*self.crop.borrow()),
+                    self.crop_lock_to_monitor.get(),
+                    background,
+                )?;
             }
         }
         Ok(())

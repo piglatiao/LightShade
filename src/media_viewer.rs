@@ -2,7 +2,11 @@ use crate::{
     media_surface::{VideoSurface, draw_text},
     picture::{self, CropRect, Picture},
 };
-use std::{cell::RefCell, path::Path, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    path::Path,
+    rc::Rc,
+};
 use windows::{
     Win32::{
         Foundation::{
@@ -35,6 +39,8 @@ struct State {
     picture: RefCell<Option<Picture>>,
     video: RefCell<Option<VideoSurface>>,
     status: RefCell<String>,
+    ratio_applied: Cell<bool>,
+    last_size: Cell<(i32, i32)>,
     _com: ComApartment,
 }
 
@@ -78,6 +84,8 @@ pub fn open(owner: HWND, path: &Path, volume: u8, mute: bool) -> Result<()> {
             picture: RefCell::new(None),
             video: RefCell::new(None),
             status: RefCell::new("正在加载…".into()),
+            ratio_applied: Cell::new(false),
+            last_size: Cell::new((width, height)),
             _com: com,
         });
         let hwnd = CreateWindowExW(
@@ -148,6 +156,174 @@ fn footer_rect(hwnd: HWND) -> RECT {
     rect
 }
 
+fn window_size(hwnd: HWND) -> (i32, i32) {
+    let mut bounds = RECT::default();
+    unsafe {
+        let _ = GetWindowRect(hwnd, &mut bounds);
+    }
+    (
+        (bounds.right - bounds.left).max(1),
+        (bounds.bottom - bounds.top).max(1),
+    )
+}
+
+fn frame_size(hwnd: HWND) -> (i32, i32) {
+    let mut outer = RECT::default();
+    let mut client = RECT::default();
+    unsafe {
+        let _ = GetWindowRect(hwnd, &mut outer);
+        let _ = GetClientRect(hwnd, &mut client);
+    }
+    (
+        (outer.right - outer.left - client.right + client.left).max(0),
+        (outer.bottom - outer.top - client.bottom + client.top).max(0),
+    )
+}
+
+fn resize_for_ratio(hwnd: HWND, bounds: &mut RECT, edge: usize, ratio: f64, old_size: (i32, i32)) {
+    if !ratio.is_finite() || ratio <= 0.0 {
+        return;
+    }
+    let requested_width = (bounds.right - bounds.left).max(1);
+    let requested_height = (bounds.bottom - bounds.top).max(1);
+    let (frame_width, frame_height) = frame_size(hwnd);
+    let footer = footer_height(hwnd);
+    let dpi = unsafe { GetDpiForWindow(hwnd).max(96) } as i32;
+    let minimum_video_width = (320 * dpi / 96).max(1);
+    let width_edge = matches!(edge, 1 | 2);
+    let height_edge = matches!(edge, 3 | 6);
+    let width_driven = if width_edge {
+        true
+    } else if height_edge {
+        false
+    } else {
+        (requested_width - old_size.0).abs() >= (requested_height - old_size.1).abs()
+    };
+    let (old_left, old_top, old_right, old_bottom) =
+        (bounds.left, bounds.top, bounds.right, bounds.bottom);
+    let left_edge = matches!(edge, 1 | 4 | 7);
+    let right_edge = matches!(edge, 2 | 5 | 8);
+    let top_edge = matches!(edge, 3 | 4 | 5);
+    let bottom_edge = matches!(edge, 6 | 7 | 8);
+    let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+    let mut info = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    let (available_width, available_height) =
+        if unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool() {
+            let work = info.rcWork;
+            let center_x = old_left + (old_right - old_left) / 2;
+            let center_y = old_top + (old_bottom - old_top) / 2;
+            let horizontal = if left_edge {
+                old_right - work.left
+            } else if right_edge {
+                work.right - old_left
+            } else {
+                2 * (center_x - work.left).min(work.right - center_x)
+            };
+            let vertical = if top_edge {
+                old_bottom - work.top
+            } else if bottom_edge {
+                work.bottom - old_top
+            } else {
+                2 * (center_y - work.top).min(work.bottom - center_y)
+            };
+            (
+                (horizontal - frame_width).max(1),
+                (vertical - frame_height - footer).max(1),
+            )
+        } else {
+            (i32::MAX, i32::MAX)
+        };
+    let maximum_video_width = (available_width as f64)
+        .min(available_height as f64 * ratio)
+        .floor()
+        .max(1.0);
+    let minimum_video_width = (minimum_video_width as f64).min(maximum_video_width);
+    let requested_video_width = if width_driven {
+        (requested_width - frame_width) as f64
+    } else {
+        (requested_height - frame_height - footer).max(1) as f64 * ratio
+    };
+    let video_width = requested_video_width
+        .clamp(minimum_video_width, maximum_video_width)
+        .round() as i32;
+    let video_height = (video_width as f64 / ratio).ceil() as i32;
+    let width = video_width + frame_width;
+    let height = video_height + footer + frame_height;
+    if left_edge {
+        bounds.left = old_right - width;
+        bounds.right = old_right;
+    } else if right_edge {
+        bounds.left = old_left;
+        bounds.right = old_left + width;
+    } else {
+        let center = old_left + (old_right - old_left) / 2;
+        bounds.left = center - width / 2;
+        bounds.right = bounds.left + width;
+    }
+    if top_edge {
+        bounds.top = old_bottom - height;
+        bounds.bottom = old_bottom;
+    } else if bottom_edge {
+        bounds.top = old_top;
+        bounds.bottom = old_top + height;
+    } else {
+        let center = old_top + (old_bottom - old_top) / 2;
+        bounds.top = center - height / 2;
+        bounds.bottom = bounds.top + height;
+    }
+}
+
+fn fit_initial_ratio(hwnd: HWND, ratio: f64) -> Option<(i32, i32)> {
+    if !ratio.is_finite() || ratio <= 0.0 {
+        return None;
+    }
+    let mut outer = RECT::default();
+    if unsafe { GetWindowRect(hwnd, &mut outer) }.is_err() {
+        return None;
+    }
+    let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+    let mut info = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    if !unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool() {
+        return None;
+    }
+    let (frame_width, frame_height) = frame_size(hwnd);
+    let footer = footer_height(hwnd);
+    let work = info.rcWork;
+    let margin = (24 * unsafe { GetDpiForWindow(hwnd) }.max(96) as i32 + 48) / 96;
+    let available_width = (work.right - work.left - frame_width - margin).max(1);
+    let available_height = (work.bottom - work.top - frame_height - footer - margin).max(1);
+    let current_client_width = (outer.right - outer.left - frame_width).max(1);
+    let video_width = (current_client_width as f64)
+        .min(available_width as f64)
+        .min(available_height as f64 * ratio)
+        .floor()
+        .max(1.0) as i32;
+    let video_height = (video_width as f64 / ratio).round().max(1.0) as i32;
+    let width = video_width + frame_width;
+    let height = video_height + footer + frame_height;
+    let left = work.left + (work.right - work.left - width) / 2;
+    let top = work.top + (work.bottom - work.top - height) / 2;
+    unsafe {
+        SetWindowPos(
+            hwnd,
+            None,
+            left,
+            top,
+            width,
+            height,
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        )
+        .ok()?;
+    }
+    Some((width, height))
+}
+
 unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     if message == WM_NCCREATE {
         let create = unsafe { &*(lp.0 as *const CREATESTRUCTW) };
@@ -195,6 +371,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
             unsafe { DefWindowProcW(hwnd, message, wp, lp) }
         }
         WM_SIZE => {
+            state.last_size.set(window_size(hwnd));
             if let Some(video) = state.video.borrow().as_ref() {
                 let minimized = wp.0 == SIZE_MINIMIZED as usize;
                 let result = video.set_suspended(minimized).and_then(|()| {
@@ -214,8 +391,21 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
             LRESULT(0)
         }
         WM_TIMER if wp.0 == STATUS_TIMER => {
-            if let Some(video) = state.video.borrow().as_ref() {
-                let status = video.status();
+            let ratio = state
+                .video
+                .borrow()
+                .as_ref()
+                .and_then(VideoSurface::aspect_ratio);
+            if !state.ratio_applied.get() {
+                if let Some(ratio) = ratio {
+                    if let Some(size) = fit_initial_ratio(hwnd, ratio) {
+                        state.last_size.set(size);
+                    }
+                    state.ratio_applied.set(true);
+                }
+            }
+            let status = state.video.borrow().as_ref().map(VideoSurface::status);
+            if let Some(status) = status {
                 if *state.status.borrow() != status {
                     *state.status.borrow_mut() = status;
                     unsafe {
@@ -225,11 +415,62 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
             }
             LRESULT(0)
         }
+        WM_SIZING => {
+            if let Some(ratio) = state
+                .video
+                .borrow()
+                .as_ref()
+                .and_then(VideoSurface::aspect_ratio)
+            {
+                let bounds = unsafe { &mut *(lp.0 as *mut RECT) };
+                resize_for_ratio(hwnd, bounds, wp.0, ratio, state.last_size.get());
+                state.last_size.set((
+                    (bounds.right - bounds.left).max(1),
+                    (bounds.bottom - bounds.top).max(1),
+                ));
+                return LRESULT(1);
+            }
+            unsafe { DefWindowProcW(hwnd, message, wp, lp) }
+        }
         WM_GETMINMAXINFO => {
             let info = unsafe { &mut *(lp.0 as *mut MINMAXINFO) };
             let dpi = unsafe { GetDpiForWindow(hwnd).max(96) } as i32;
-            info.ptMinTrackSize.x = 360 * dpi / 96;
-            info.ptMinTrackSize.y = 260 * dpi / 96;
+            let (frame_width, frame_height) = frame_size(hwnd);
+            let mut minimum_video_width = 320 * dpi / 96;
+            let mut minimum_video_height = state
+                .video
+                .borrow()
+                .as_ref()
+                .and_then(VideoSurface::aspect_ratio)
+                .filter(|ratio| ratio.is_finite() && *ratio > 0.0)
+                .map_or(220 * dpi / 96, |ratio| {
+                    (minimum_video_width as f64 / ratio).ceil() as i32
+                });
+            let ratio = state
+                .video
+                .borrow()
+                .as_ref()
+                .and_then(VideoSurface::aspect_ratio)
+                .filter(|ratio| ratio.is_finite() && *ratio > 0.0);
+            if let Some(ratio) = ratio {
+                let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+                let mut monitor_info = MONITORINFO {
+                    cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                    ..Default::default()
+                };
+                if unsafe { GetMonitorInfoW(monitor, &mut monitor_info) }.as_bool() {
+                    let work = monitor_info.rcWork;
+                    let available_width = (work.right - work.left - frame_width).max(1);
+                    let available_height =
+                        (work.bottom - work.top - frame_height - footer_height(hwnd)).max(1);
+                    minimum_video_width = minimum_video_width
+                        .min(available_width)
+                        .min((available_height as f64 * ratio).floor().max(1.0) as i32);
+                    minimum_video_height = (minimum_video_width as f64 / ratio).ceil() as i32;
+                }
+            }
+            info.ptMinTrackSize.x = minimum_video_width + frame_width;
+            info.ptMinTrackSize.y = minimum_video_height + footer_height(hwnd) + frame_height;
             LRESULT(0)
         }
         WM_DPICHANGED => {
@@ -244,6 +485,28 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
                     rect.bottom - rect.top,
                     SWP_NOZORDER | SWP_NOACTIVATE,
                 );
+            }
+            if let Some(ratio) = state
+                .video
+                .borrow()
+                .as_ref()
+                .and_then(VideoSurface::aspect_ratio)
+            {
+                let mut bounds = RECT::default();
+                if unsafe { GetWindowRect(hwnd, &mut bounds) }.is_ok() {
+                    resize_for_ratio(hwnd, &mut bounds, 0, ratio, state.last_size.get());
+                    unsafe {
+                        let _ = SetWindowPos(
+                            hwnd,
+                            None,
+                            bounds.left,
+                            bounds.top,
+                            bounds.right - bounds.left,
+                            bounds.bottom - bounds.top,
+                            SWP_NOZORDER | SWP_NOACTIVATE,
+                        );
+                    }
+                }
             }
             if let Some(video) = state.video.borrow().as_ref() {
                 if let Err(error) = video.set_bounds(content_rect(hwnd)) {

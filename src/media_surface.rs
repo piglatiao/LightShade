@@ -1,5 +1,5 @@
 use crate::{
-    config::VideoDisplayMode,
+    config::{CropRect, VideoDisplayMode},
     picture,
     video::{self, Video},
 };
@@ -36,6 +36,8 @@ struct State {
     paused: Cell<bool>,
     suspended: Cell<bool>,
     looping: Cell<bool>,
+    mode: Cell<VideoDisplayMode>,
+    crop: Cell<Option<CropRect>>,
     audio: String,
     error: RefCell<Option<String>>,
     _com: ComApartment,
@@ -98,6 +100,8 @@ impl VideoSurface {
                 paused: Cell::new(false),
                 suspended: Cell::new(false),
                 looping: Cell::new(true),
+                mode: Cell::new(VideoDisplayMode::Fit),
+                crop: Cell::new(None),
                 audio: if mute || volume == 0 {
                     "静音".into()
                 } else {
@@ -166,6 +170,10 @@ impl VideoSurface {
         self.state.error.borrow().is_some()
     }
 
+    pub(crate) fn is_ready(&self) -> bool {
+        self.state.ready.get() && self.state.error.borrow().is_none()
+    }
+
     pub(crate) fn toggle_paused(&self) -> Result<()> {
         if !self.state.ready.get() || self.state.error.borrow().is_some() {
             return Ok(());
@@ -204,6 +212,71 @@ impl VideoSurface {
             format!("正在播放 · {} · 空格暂停 · Esc 关闭", self.state.audio)
         }
     }
+
+    /// 返回已就绪视频的显示比例，供查看窗口计算客户区尺寸。
+    pub(crate) fn aspect_ratio(&self) -> Option<f64> {
+        if !self.state.ready.get() {
+            return None;
+        }
+        self.state
+            .player
+            .borrow()
+            .as_ref()
+            .and_then(Video::display_aspect_ratio)
+            .filter(|ratio| ratio.is_finite() && *ratio > 0.0)
+    }
+
+    /// 更新裁切预览选区，保留原有显示比例。
+    pub(crate) fn set_crop(&self, crop: Option<CropRect>) -> Result<()> {
+        let crop = crop.and_then(CropRect::clamped);
+        self.state.crop.set(crop);
+        self.state.mode.set(if crop.is_some() {
+            VideoDisplayMode::Manual
+        } else {
+            VideoDisplayMode::Fit
+        });
+        if let Err(error) = self.state.layout() {
+            self.state.fail(&error);
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn current_time(&self) -> Option<f64> {
+        self.state
+            .player
+            .borrow()
+            .as_ref()
+            .filter(|_| self.state.ready.get())
+            .map(Video::current_time)
+    }
+
+    pub(crate) fn duration(&self) -> Option<f64> {
+        self.state
+            .player
+            .borrow()
+            .as_ref()
+            .filter(|_| self.state.ready.get())
+            .map(Video::duration)
+            .filter(|duration| duration.is_finite() && *duration > 0.0)
+    }
+
+    pub(crate) fn seek(&self, seconds: f64) -> Result<()> {
+        if let Some(player) = self.state.player.borrow().as_ref() {
+            player.seek(seconds)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn set_paused(&self, paused: bool) -> Result<()> {
+        if self.state.ready.get() {
+            if let Some(player) = self.state.player.borrow().as_ref() {
+                player.set_paused(paused || self.state.suspended.get())?;
+            }
+        }
+        self.state.paused.set(paused);
+        Ok(())
+    }
 }
 impl Drop for VideoSurface {
     fn drop(&mut self) {
@@ -233,7 +306,19 @@ impl State {
     fn layout(&self) -> Result<()> {
         if self.ready.get() {
             if let Some(player) = self.player.borrow().as_ref() {
-                player.update_layout_with(self.hwnd.get(), VideoDisplayMode::Fit, BACKGROUND)?;
+                if self.mode.get() == VideoDisplayMode::Manual {
+                    if let Some(crop) = self.crop.get() {
+                        player.update_layout_with_crop(self.hwnd.get(), crop, BACKGROUND)?;
+                    } else {
+                        player.update_layout_with(
+                            self.hwnd.get(),
+                            VideoDisplayMode::Fit,
+                            BACKGROUND,
+                        )?;
+                    }
+                } else {
+                    player.update_layout_with(self.hwnd.get(), self.mode.get(), BACKGROUND)?;
+                }
             }
         }
         Ok(())

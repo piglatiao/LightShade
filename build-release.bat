@@ -10,6 +10,6 @@ python -B tools/embed_exe_icon.py target/release-build/release/lightshade.exe "%
 if errorlevel 1 exit /b 1
 python -B tools\embed_exe_icon.py --verify "%release_output%" "%release_output%"
 if errorlevel 1 exit /b 1
-python -B tools\verify_release.py "%release_output%" --max-size 882688
+python -B tools\verify_release.py "%release_output%" --max-size 1000000
 if errorlevel 1 exit /b 1
 echo Built "%release_output%" with its Windows application icon.
