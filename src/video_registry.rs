@@ -7,6 +7,7 @@ use crate::{
     video_group::Playback,
 };
 use std::{
+    cell::Cell,
     path::PathBuf,
     time::{Duration, Instant},
 };
@@ -54,6 +55,8 @@ pub struct Commit {
 pub struct VideoRegistry {
     slots: Vec<VideoSlot>,
     pending: Vec<PendingVideo>,
+    audio_route: Cell<Option<(usize, u8)>>,
+    audio_dirty: Cell<bool>,
 }
 fn bounds(m: &Monitor) -> (i32, i32, i32, i32) {
     (m.bounds.left, m.bounds.top, m.bounds.right, m.bounds.bottom)
@@ -182,6 +185,7 @@ impl VideoRegistry {
                 })
             })
         {
+            self.audio_dirty.set(true);
             for id in &ids {
                 let s = self.slots.iter().find(|s| &s.monitor == id).unwrap();
                 let mut muted = settings.clone();
@@ -516,8 +520,34 @@ impl VideoRegistry {
             .filter_map(|p| p.slots.first().map(|s| s.playback.id()))
             .collect()
     }
+    /// 音轨或音量变化时切换输出，全部静音成功后才启用目标音轨。
     pub fn audio(&self, connected: &[Monitor], preferred: Option<&str>) -> Result<()> {
-        // Do not enable anything unless every old route was successfully silenced.
+        let eligible = |s: &&VideoSlot| {
+            !s.failed
+                && !s.settings.mute
+                && s.playback
+                    .as_ref()
+                    .is_some_and(|p| p.ready && !p.paused && !p.ended)
+        };
+        let selected = preferred
+            .and_then(|id| self.slots.iter().filter(eligible).find(|s| s.monitor == id))
+            .or_else(|| {
+                connected.iter().find_map(|m| {
+                    self.slots
+                        .iter()
+                        .filter(eligible)
+                        .find(|s| s.monitor == m.id)
+                })
+            });
+        let route = selected.and_then(|slot| {
+            slot.playback
+                .as_ref()
+                .map(|playback| (playback.id(), slot.settings.volume))
+        });
+        if !self.audio_dirty.get() && self.audio_route.get() == route {
+            return Ok(());
+        }
+        self.audio_dirty.set(true);
         let mut failure = None;
         for s in &self.slots {
             if let Some(p) = &s.playback {
@@ -536,23 +566,6 @@ impl VideoRegistry {
         if let Some(e) = failure {
             return Err(e);
         }
-        let eligible = |s: &&VideoSlot| {
-            !s.failed
-                && !s.settings.mute
-                && s.playback
-                    .as_ref()
-                    .is_some_and(|p| p.ready && !p.paused && !p.ended)
-        };
-        let selected = preferred
-            .and_then(|id| self.slots.iter().filter(eligible).find(|s| s.monitor == id))
-            .or_else(|| {
-                connected.iter().find_map(|m| {
-                    self.slots
-                        .iter()
-                        .filter(eligible)
-                        .find(|s| s.monitor == m.id)
-                })
-            });
         if let Some(s) = selected {
             s.playback.as_ref().unwrap().configure_audio(
                 false,
@@ -560,6 +573,8 @@ impl VideoRegistry {
                 Some(&s.monitor),
             )?;
         }
+        self.audio_route.set(route);
+        self.audio_dirty.set(false);
         Ok(())
     }
 }

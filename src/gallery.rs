@@ -1651,11 +1651,7 @@ impl State {
             .as_ref()
             .is_none_or(|video| video.path != draft.path || video.stamp != stamp);
         let preview_bounds = self.layout(hwnd).preview;
-        let bounds = if draft.video_mode == VideoDisplayMode::Manual {
-            aspect_frame(preview_bounds, self.preview_size())
-        } else {
-            preview_bounds
-        };
+        let bounds = aspect_frame(preview_bounds, self.preview_size());
         if replace {
             // Release the old decoder before creating the next selected preview.
             self.main_video = None;
@@ -1703,7 +1699,7 @@ impl State {
             } else {
                 None
             };
-            let _ = surface.set_crop(crop);
+            let _ = surface.set_layout(draft.video_mode, crop, Some(self.preview_size()));
             // An inactive gallery yields its audio to the desktop or enlarged viewer.
             let _ = surface.set_suspended(unsafe { GetForegroundWindow() != hwnd });
         }
@@ -2979,7 +2975,12 @@ unsafe extern "system" fn window_proc(
                     .as_ref()
                     .is_some_and(|surface| surface.failed())
             {
+                let message = video
+                    .surface
+                    .as_ref()
+                    .map_or_else(String::new, |surface| surface.status());
                 video.surface = None;
+                state.message = message;
                 redraw(hwnd);
             }
             if state

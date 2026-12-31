@@ -26,6 +26,8 @@ use windows::{
 
 const CLASS: PCWSTR = w!("LightShade.MediaSurface.1");
 const BACKGROUND: COLORREF = COLORREF(0x272B24);
+const LOAD_TIMER: usize = 1;
+const LOAD_TIMEOUT_MS: u32 = 30_000;
 
 // Both the window and its Rust handle retain this state. Parent destruction clears hwnd before
 // a surviving handle can be dropped, so a recycled HWND can never be destroyed by that handle.
@@ -38,6 +40,7 @@ struct State {
     looping: Cell<bool>,
     mode: Cell<VideoDisplayMode>,
     crop: Cell<Option<CropRect>>,
+    target_size: Cell<Option<(u32, u32)>>,
     audio: String,
     error: RefCell<Option<String>>,
     _com: ComApartment,
@@ -102,6 +105,7 @@ impl VideoSurface {
                 looping: Cell::new(true),
                 mode: Cell::new(VideoDisplayMode::Fit),
                 crop: Cell::new(None),
+                target_size: Cell::new(None),
                 audio: if mute || volume == 0 {
                     "静音".into()
                 } else {
@@ -129,6 +133,9 @@ impl VideoSurface {
             let player = Video::new(hwnd, path, hwnd, true, mute)?;
             player.set_volume(volume)?;
             *surface.state.player.borrow_mut() = Some(player);
+            if SetTimer(Some(hwnd), LOAD_TIMER, LOAD_TIMEOUT_MS, None) == 0 {
+                return Err(Error::from_thread());
+            }
             Ok(surface)
         }
     }
@@ -229,12 +236,24 @@ impl VideoSurface {
     /// 更新裁切预览选区，保留原有显示比例。
     pub(crate) fn set_crop(&self, crop: Option<CropRect>) -> Result<()> {
         let crop = crop.and_then(CropRect::clamped);
-        self.state.crop.set(crop);
-        self.state.mode.set(if crop.is_some() {
+        let mode = if crop.is_some() {
             VideoDisplayMode::Manual
         } else {
             VideoDisplayMode::Fit
-        });
+        };
+        self.set_layout(mode, crop, self.state.target_size.get())
+    }
+
+    /// 设置预览模式、裁切选区和目标屏幕尺寸，复用壁纸布局计算。
+    pub(crate) fn set_layout(
+        &self,
+        mode: VideoDisplayMode,
+        crop: Option<CropRect>,
+        target_size: Option<(u32, u32)>,
+    ) -> Result<()> {
+        self.state.crop.set(crop.and_then(CropRect::clamped));
+        self.state.mode.set(mode);
+        self.state.target_size.set(target_size);
         if let Err(error) = self.state.layout() {
             self.state.fail(&error);
             return Err(error);
@@ -297,6 +316,9 @@ impl State {
     fn fail(&self, error: impl std::fmt::Display) {
         *self.error.borrow_mut() = Some(format!("无法播放视频：{error}"));
         self.ready.set(false);
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd.get()), LOAD_TIMER);
+        }
         let player = self.player.borrow_mut().take();
         drop(player);
         unsafe {
@@ -317,7 +339,12 @@ impl State {
                         )?;
                     }
                 } else {
-                    player.update_layout_with(self.hwnd.get(), self.mode.get(), BACKGROUND)?;
+                    player.update_layout_with_target(
+                        self.hwnd.get(),
+                        self.mode.get(),
+                        BACKGROUND,
+                        self.target_size.get(),
+                    )?;
                 }
             }
         }
@@ -350,6 +377,9 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
                 return LRESULT(0);
             }
             let result = if message == video::VIDEO_READY {
+                unsafe {
+                    let _ = KillTimer(Some(hwnd), LOAD_TIMER);
+                }
                 state.ready.set(true);
                 state.layout().and_then(|()| {
                     state
@@ -375,6 +405,12 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
             };
             if let Err(error) = result {
                 state.fail(error);
+            }
+            LRESULT(0)
+        }
+        WM_TIMER if wp.0 == LOAD_TIMER => {
+            if !state.ready.get() && state.error.borrow().is_none() {
+                state.fail("视频加载超时，请重新打开预览。");
             }
             LRESULT(0)
         }
@@ -408,6 +444,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
         }
         WM_NCDESTROY => {
             unsafe {
+                let _ = KillTimer(Some(hwnd), LOAD_TIMER);
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             }
             state.ready.set(false);

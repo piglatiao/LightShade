@@ -2606,11 +2606,6 @@ impl App {
                 }
             }
         }
-        for entry in &candidate.monitor_assignments {
-            if !connected.iter().any(|monitor| monitor.id == entry.id) {
-                warnings.push("一台已配置显示器已断开；保留其设置，连接后恢复。".into());
-            }
-        }
         if !outputs.is_empty() {
             wallpaper::apply_targets(&outputs)?;
         }
@@ -3191,6 +3186,7 @@ fn run() -> Result<()> {
             app.startup_restore_at = None;
             app.startup_restore_attempts = app.startup_restore_attempts.saturating_add(1);
             if app.settings.per_monitor_images {
+                app.restore_monitor_videos();
                 match app.restore_monitor_images() {
                     Err(error) => {
                         app.retry_startup_restore("无法恢复显示器图片。", &error);
@@ -3218,7 +3214,6 @@ fn run() -> Result<()> {
                                     &format!("显示器布局提示\n\n{}", warnings.join("\n")),
                                 );
                             }
-                            app.restore_monitor_videos();
                         }
                     }
                 }

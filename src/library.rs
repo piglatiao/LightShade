@@ -404,7 +404,9 @@ impl Window {
         monitors: &[Monitor],
         video: bool,
     ) {
-        self.state.targeted.set(true);
+        if !self.state.targeted.replace(true) {
+            self.state.next_check.set(Instant::now());
+        }
         if *self.state.monitors.borrow() != monitors {
             self.state.monitors.replace(monitors.to_vec());
             if let Target::Monitor(id) = self.target()
@@ -413,6 +415,7 @@ impl Window {
                 self.state.target.replace(Target::All);
             }
             refresh_targets(self.hwnd, &self.state);
+            self.state.next_check.set(Instant::now());
         }
         self.refresh(settings, video);
     }
@@ -426,19 +429,25 @@ impl Window {
         scanning: bool,
     ) {
         let mut sources = self.state.sources.borrow_mut();
-        let next = SourceView {
-            target: target.clone(),
-            paths: paths.to_vec(),
-            status: status.to_string(),
-            scanning,
-        };
         if let Some(view) = sources.iter_mut().find(|view| view.target == *target) {
-            *view = next;
+            if view.paths == paths && view.status == status && view.scanning == scanning {
+                return;
+            }
+            view.paths = paths.to_vec();
+            view.status = status.to_owned();
+            view.scanning = scanning;
         } else {
-            sources.push(next);
+            sources.push(SourceView {
+                target: target.clone(),
+                paths: paths.to_vec(),
+                status: status.to_owned(),
+                scanning,
+            });
         }
         drop(sources);
-        render(self.hwnd, &self.state);
+        if self.target() == *target {
+            render(self.hwnd, &self.state);
+        }
     }
 
     /// Show failures reported by this target's rotation runtime without decoding files.
@@ -463,7 +472,16 @@ impl Window {
     }
 
     pub fn refresh(&mut self, settings: &Settings, video: bool) {
-        self.state.settings.replace(Some(settings.clone()));
+        let changed = self.state.settings.borrow().as_ref() != Some(settings);
+        if !changed
+            && self.state.video.get() == video
+            && Instant::now() < self.state.next_check.get()
+        {
+            return;
+        }
+        if changed {
+            self.state.settings.replace(Some(settings.clone()));
+        }
         self.state.video.set(video);
         render(self.hwnd, &self.state);
     }
@@ -598,7 +616,9 @@ fn set_combo(hwnd: HWND, id: i32, values: &[&str], selected: usize) {
 fn select_combo(hwnd: HWND, id: i32, selected: usize) {
     unsafe {
         if let Ok(control) = GetDlgItem(Some(hwnd), id) {
-            SendMessageW(control, CB_SETCURSEL, Some(WPARAM(selected)), None);
+            if SendMessageW(control, CB_GETCURSEL, None, None).0 != selected as isize {
+                SendMessageW(control, CB_SETCURSEL, Some(WPARAM(selected)), None);
+            }
         }
     }
 }
@@ -1028,6 +1048,9 @@ fn wide(value: &str) -> Vec<u16> {
 }
 
 fn set_text(hwnd: HWND, id: i32, value: &str) {
+    if text(hwnd, id) == value {
+        return;
+    }
     unsafe {
         if let Ok(control) = GetDlgItem(Some(hwnd), id) {
             let text = wide(value);

@@ -196,6 +196,18 @@ impl Video {
         mode: VideoDisplayMode,
         background: COLORREF,
     ) -> Result<()> {
+        self.update_layout_with_target(hwnd, mode, background, None)
+    }
+
+    /// 按目标屏幕尺寸计算显示模式，再将目标矩形缩放到预览窗口。
+    /// target_size 为空时直接使用窗口尺寸。
+    pub fn update_layout_with_target(
+        &self,
+        hwnd: HWND,
+        mode: VideoDisplayMode,
+        background: COLORREF,
+        target_size: Option<(u32, u32)>,
+    ) -> Result<()> {
         unsafe {
             if !self.engine.HasVideo().as_bool() {
                 return Err(MF_E_INVALIDMEDIATYPE.into());
@@ -203,14 +215,22 @@ impl Video {
             let engine_ex: IMFMediaEngineEx = self.engine.cast()?;
             let mut client = RECT::default();
             GetClientRect(hwnd, &mut client)?;
+            if client.right <= client.left || client.bottom <= client.top {
+                return Ok(());
+            }
             let (mut native_width, mut native_height) = (0, 0);
             self.engine
                 .GetNativeVideoSize(Some(&mut native_width), Some(&mut native_height))?;
             let (mut aspect_width, mut aspect_height) = (0, 0);
             self.engine
                 .GetVideoAspectRatio(Some(&mut aspect_width), Some(&mut aspect_height))?;
-            let Some((source, dest)) = layout_rects(
-                client,
+            let layout_bounds = target_size.map_or(client, |(width, height)| RECT {
+                right: width.clamp(1, i32::MAX as u32) as i32,
+                bottom: height.clamp(1, i32::MAX as u32) as i32,
+                ..Default::default()
+            });
+            let Some((source, mut dest)) = layout_rects(
+                layout_bounds,
                 native_width,
                 native_height,
                 aspect_width,
@@ -219,6 +239,24 @@ impl Video {
             ) else {
                 return Ok(());
             };
+            if target_size.is_some() {
+                let width = i64::from(client.right) - i64::from(client.left);
+                let height = i64::from(client.bottom) - i64::from(client.top);
+                let map_x = |x: i32| {
+                    client.left + (i64::from(x) * width / i64::from(layout_bounds.right)) as i32
+                };
+                let map_y = |y: i32| {
+                    client.top + (i64::from(y) * height / i64::from(layout_bounds.bottom)) as i32
+                };
+                let left = map_x(dest.left).clamp(client.left, client.right - 1);
+                let top = map_y(dest.top).clamp(client.top, client.bottom - 1);
+                dest = RECT {
+                    left,
+                    top,
+                    right: map_x(dest.right).clamp(left + 1, client.right),
+                    bottom: map_y(dest.bottom).clamp(top + 1, client.bottom),
+                };
+            }
             let border = MFARGB {
                 rgbRed: background.0 as u8,
                 rgbGreen: (background.0 >> 8) as u8,
